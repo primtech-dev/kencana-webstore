@@ -258,7 +258,7 @@ class CheckoutController extends Controller
                     'total_amount' => $totalAmount,
                     'payment_method_id' => $validated['payment_method_id'],
                     'placed_at' => Carbon::now(),
-                    'meta' => json_encode(['delivery_mode' => $mode, 'selected_address_id' => $addressId]),
+                    'meta' => ['delivery_mode' => $mode, 'selected_address_id' => $addressId],
                     'address_id' => $addressId,
                     'delivery_method' => $mode,
                 ];
@@ -288,8 +288,14 @@ class CheckoutController extends Controller
 
 
 
-            return redirect()->route('cart.index')
-                ->with('success', 'Pesanan berhasil dibuat. Admin akan segera menghubungi Anda.');
+            // Satu order -> langsung ke halaman pembayaran Midtrans.
+            // Beberapa order (beda cabang) -> daftar transaksi "Menunggu Bayar".
+            if (count($orders) === 1) {
+                return redirect()->route('payment.show', $orders[0]->order_no);
+            }
+
+            return redirect()->route('history.transactions.index', ['status' => 'pending'])
+                ->with('success', 'Pesanan berhasil dibuat. Silakan selesaikan pembayaran untuk setiap pesanan.');
         } catch (\Exception $e) {
             DB::rollBack();
             Log::error('Order Creation Failed: ' . $e->getMessage(), ['exception' => $e]);

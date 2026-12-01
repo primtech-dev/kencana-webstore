@@ -41,4 +41,16 @@ return [
         'redirect' => env('GOOGLE_REDIRECT_URI'),
     ],
 
+    'midtrans' => [
+        'server_key' => env('MIDTRANS_SERVER_KEY'),
+        'client_key' => env('MIDTRANS_CLIENT_KEY'),
+        'is_production' => (bool) env('MIDTRANS_IS_PRODUCTION', false),
+    ],
+
+    // Akun demo untuk review payment gateway: OTP tetap, tanpa kirim WhatsApp.
+    'demo_account' => [
+        'phone' => env('DEMO_ACCOUNT_PHONE'),
+        'otp' => env('DEMO_ACCOUNT_OTP'),
+    ],
+
 ];

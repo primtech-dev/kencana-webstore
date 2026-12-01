@@ -166,7 +166,7 @@
                 {{-- Tombol Aksi --}}
                 <div class="mt-8 space-y-3">
                     @if ($status == 'pending')
-                    <button class="w-full py-4 rounded-xl bg-red-600 text-white font-extrabold hover:bg-red-700 shadow-lg transition">Lanjutkan Pembayaran</button>
+                    <a href="{{ route('payment.show', $transaction->order_no) }}" class="block text-center w-full py-4 rounded-xl bg-red-600 text-white font-extrabold hover:bg-red-700 shadow-lg transition">Lanjutkan Pembayaran</a>
                     @elseif ($status == 'shipped')
                     <button onclick="toggleModal('modalConfirm')" class="w-full py-4 rounded-xl bg-indigo-600 text-white font-extrabold hover:bg-indigo-700 shadow-lg transition">Konfirmasi Selesai</button>
                     @elseif ($status == 'complete')

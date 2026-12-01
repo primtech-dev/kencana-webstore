@@ -86,7 +86,7 @@
 
                     {{-- Input tersembunyi untuk data checkout yang dikumpulkan JS --}}
                     <input type="hidden" name="shipping_details_json" id="shipping-details-input">
-                    <input type="hidden" name="payment_method_id" value="1">
+                    <input type="hidden" name="payment_method_id" value="{{ \App\Models\PaymentMethod::where('code', 'midtrans_snap')->value('id') ?? 1 }}">
                     <input type="hidden" name="items_json" value='@json($selectedItemIds)'>
                     <input type="hidden" name="variant_id" value="{{ request('variant_id') }}">
                     <input type="hidden" name="quantity" value="{{ request('quantity') }}">
@@ -315,8 +315,13 @@
                                 <span class="text-gray-800" id="final-total-display">Rp{{ number_format($totalHarga, 0, ',', '.') }}</span>
                             </div>
 
+                            <div class="mt-4 p-3 rounded-lg bg-gray-50 border border-gray-100 text-sm text-gray-700">
+                                <p class="font-bold text-gray-800 mb-1"><i class="fas fa-lock mr-1 text-primary"></i> Metode Pembayaran</p>
+                                <p>Pilih metode pembayaran (Virtual Account, QRIS, e-Wallet, Kartu Kredit, dll.) pada halaman pembayaran aman Midtrans setelah menekan tombol di bawah.</p>
+                            </div>
+
                             <button type="submit" class="w-full py-3 mt-6 rounded-lg bg-primary text-white font-bold text-lg hover:bg-orange-600 transition duration-150 shadow-md shadow-primary/50">
-                                Proses Pesanan
+                                Lanjut ke Pembayaran
                             </button>
 
                         </div>

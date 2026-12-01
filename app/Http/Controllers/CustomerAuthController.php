@@ -56,6 +56,20 @@ class CustomerAuthController extends Controller
     private function generateAndSendOtp($phone, $type)
     {
         $otp = random_int(100000, 999999);
+
+        // Akun demo (untuk review payment gateway): OTP tetap, tanpa kirim WhatsApp.
+        // Aktif hanya jika DEMO_ACCOUNT_PHONE dan DEMO_ACCOUNT_OTP diisi di .env.
+        $demoPhone = config('services.demo_account.phone');
+        $demoOtp = config('services.demo_account.otp');
+        if ($demoPhone && $demoOtp && $phone === $demoPhone) {
+            Session::put('otp.phone', $phone);
+            Session::put('otp.code', (string) $demoOtp);
+            Session::put('otp.type', $type);
+            Session::put('otp.expires_at', now()->addMinutes(10));
+
+            return true;
+        }
+
         $message = "Kode Verifikasi ({$type}) Kencana Store Anda adalah: {$otp}. Jangan berikan kode ini kepada siapapun. Kode berlaku 1 menit.";
 
         $response = $this->sendWhatsAppNotification($phone, $message);

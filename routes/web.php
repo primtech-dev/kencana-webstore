@@ -10,6 +10,7 @@ use App\Http\Controllers\GoogleLoginController;
 use App\Http\Controllers\HistoryTransactionController;
 use App\Http\Controllers\MemberAddressController;
 use App\Http\Controllers\MemberController;
+use App\Http\Controllers\PaymentController;
 use App\Http\Controllers\ProductController;
 
 // Route::get('/', function () {
@@ -197,6 +198,9 @@ Route::middleware(['auth:customer'])->group(function () {
         Route::post('/process', [CheckoutController::class, 'store'])->name('checkout.store');
     });
 
+    Route::get('/pembayaran/{order_no}', [PaymentController::class, 'show'])->name('payment.show');
+    Route::post('/pembayaran/{order_no}/token', [PaymentController::class, 'token'])->name('payment.token');
+
     Route::group(['prefix' => 'history-transactions'], function () {
         Route::get('/', [HistoryTransactionController::class, 'index'])->name('history.transactions.index');
         Route::get('/{order_no}', [HistoryTransactionController::class, 'show'])->name('history.transactions.show');
@@ -205,3 +209,6 @@ Route::middleware(['auth:customer'])->group(function () {
 
     Route::post('/review-store/{orderId}', [HistoryTransactionController::class, 'storeReview'])->name('history.transactions.review');
 });
+
+// Webhook Midtrans (publik, diverifikasi dengan signature_key)
+Route::post('/midtrans/notification', [PaymentController::class, 'notification'])->name('midtrans.notification');
