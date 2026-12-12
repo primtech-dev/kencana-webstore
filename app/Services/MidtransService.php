@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Order;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Http;
 
 class MidtransService
@@ -21,13 +22,17 @@ class MidtransService
             : 'https://app.sandbox.midtrans.com/snap/snap.js';
     }
 
+    /** Snap token berlaku 24 jam; dipakai ulang hanya selama masih segar (pakai margin 1 jam). */
+    private const TOKEN_TTL_HOURS = 23;
+
     /**
-     * Buat Snap token untuk order. Token dipakai ulang selama order belum dibayar.
+     * Buat Snap token untuk order. Token dipakai ulang selama belum kedaluwarsa
+     * dan total order tidak berubah; selain itu dibuat token baru.
      */
     public function createSnapToken(Order $order): string
     {
         $meta = $this->metaOf($order);
-        if (!empty($meta['snap_token'])) {
+        if ($this->tokenStillValid($meta, $order)) {
             return $meta['snap_token'];
         }
 
@@ -69,10 +74,25 @@ class MidtransService
         }
 
         $meta['snap_token'] = $response->json('token');
+        $meta['snap_token_at'] = now()->toIso8601String();
+        $meta['snap_token_amount'] = (int) $order->total_amount;
         $order->meta = $meta;
         $order->save();
 
         return $meta['snap_token'];
+    }
+
+    private function tokenStillValid(array $meta, Order $order): bool
+    {
+        if (empty($meta['snap_token']) || empty($meta['snap_token_at'])) {
+            return false;
+        }
+
+        if (($meta['snap_token_amount'] ?? null) !== (int) $order->total_amount) {
+            return false;
+        }
+
+        return Carbon::parse($meta['snap_token_at'])->addHours(self::TOKEN_TTL_HOURS)->isFuture();
     }
 
     /** Meta order lama tersimpan sebagai string JSON (double-encoded); normalkan ke array. */
@@ -86,15 +106,27 @@ class MidtransService
         return is_array($meta) ? $meta : [];
     }
 
+    /**
+     * Verifikasi signature_key notifikasi: SHA512(order_id + status_code + gross_amount + secret).
+     * Akun Midtrans yang memakai "Signature Secret Key" menandatangani dengan key itu;
+     * akun lain memakai Server Key. Keduanya rahasia, jadi keduanya diterima.
+     */
     public function validSignature(array $data): bool
     {
-        $expected = hash('sha512',
-            ($data['order_id'] ?? '') .
-            ($data['status_code'] ?? '') .
-            ($data['gross_amount'] ?? '') .
-            config('services.midtrans.server_key')
-        );
+        $received = (string) ($data['signature_key'] ?? '');
+        $payload = ($data['order_id'] ?? '') . ($data['status_code'] ?? '') . ($data['gross_amount'] ?? '');
 
-        return hash_equals($expected, $data['signature_key'] ?? '');
+        $secrets = array_filter([
+            config('services.midtrans.signature_key'),
+            config('services.midtrans.server_key'),
+        ]);
+
+        foreach ($secrets as $secret) {
+            if (hash_equals(hash('sha512', $payload . $secret), $received)) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

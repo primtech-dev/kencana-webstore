@@ -27,7 +27,7 @@ class HistoryTransactionController extends Controller
 
         // 3. Query dasar: Ambil transaksi milik customer ini
         $query = Order::where('customer_id', $customerId)
-            ->with(['items.product']); // Eager load relasi yang dibutuhkan di view
+            ->with(['items.product.images', 'branch']); // Eager load relasi yang dibutuhkan di view
 
         // 4. Hitung jumlah transaksi untuk setiap status (untuk kebutuhan filter di view)
         $statusCounts = $this->getStatusCounts($customerId);
@@ -88,7 +88,7 @@ class HistoryTransactionController extends Controller
         // Cari transaksi berdasarkan order_no dan pastikan milik customer yang sedang login
         $transaction = Order::where('order_no', $order_no)
             ->where('customer_id', $customerId)
-            ->with(['items.product'])
+            ->with(['items.product.images', 'branch', 'address', 'customer'])
             ->firstOrFail();
 
         return view('frontend.member.detail-transaksi', [

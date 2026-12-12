@@ -11,6 +11,11 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Di belakang proxy/tunnel (ngrok, load balancer) HTTPS diteruskan lewat header
+        // X-Forwarded-*; tanpa ini route()/asset() menghasilkan URL http:// sehingga
+        // request AJAX diblokir browser sebagai mixed content.
+        $middleware->trustProxies(at: '*');
+
         $middleware->validateCsrfTokens(except: [
             'midtrans/notification',
         ]);
