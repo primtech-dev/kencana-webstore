@@ -19,6 +19,7 @@ use Illuminate\Support\Str;
 use App\Models\ProductVariant;
 use Illuminate\Support\Facades\Http;
 use Symfony\Component\Mime\Message;
+use App\Services\BranchOrderNotifier;
 use App\Services\StockReservation;
 use App\Services\StockUnavailableException;
 
@@ -305,8 +306,14 @@ class CheckoutController extends Controller
 
             DB::commit();
 
-            foreach ($orders as $order) {
-                $this->WaNotification($order);
+            // Pesanan non-gateway (transfer manual / COD) perlu dikonfirmasi admin cabang. Pesanan gateway
+            // diberitahukan saat lunas (webhook Midtrans), bukan saat dibuat.
+            $paymentMethod = PaymentMethod::find($validated['payment_method_id']);
+            if ($paymentMethod && !in_array($paymentMethod->provider, ['midtrans', 'xendit', 'ipaymu', 'duitku'], true)) {
+                foreach ($orders as $order) {
+                    $orderId = $order->id;
+                    dispatch(fn () => app(BranchOrderNotifier::class)->notify($orderId, 'confirm'))->afterResponse();
+                }
             }
 
             // $this->WaNotification($orders[0]);
@@ -479,115 +486,4 @@ class CheckoutController extends Controller
     //     // Kirim notifikasi
     //     $this->sendWhatsAppNotification("085847406716", $message);
     // }
-
-    public function WaNotification($data_order)
-{
-    // Cek Address
-    $alamatLengkap = $data_order->address
-        ? "{$data_order->address->street}, {$data_order->address->city}"
-        : 'Pengambilan di tempat / Alamat tidak tersedia';
-
-    // Perhitungan Total Item (Diperlukan untuk Rincian Biaya)
-    $totalItemPrice = 0;
-    foreach ($data_order->items as $item) {
-        $itemTotal = $item->line_total_after_discount ?? $item->line_total_before_discount;
-        $totalItemPrice += $itemTotal;
-    }
-
-    // Tentukan lebar padding standar (misalnya 18 karakter untuk label)
-    $padWidth = 18;
-
-    // --- Template Pesan ---
-    $message = "*[ NOTIFIKASI ORDER BARU ]*\n";
-    $message .= "====================================\n\n";
-
-    // --- Detail Order dan Pelanggan ---
-    $message .= "*[ A. INFORMASI DASAR ]*\n";
-    $message .= "------------------------------------\n";
-    $message .= str_pad("Nomor Order:", $padWidth, ' ', STR_PAD_RIGHT) . " `{$data_order->order_no}`\n";
-    $message .= str_pad("Waktu Order:", $padWidth, ' ', STR_PAD_RIGHT) . \Carbon\Carbon::parse($data_order->placed_at)->format('d M Y, H:i') . " WIB\n";
-    $message .= str_pad("Cabang:", $padWidth, ' ', STR_PAD_RIGHT) . ($data_order->branch->name ?? 'Utama') . "\n";
-    $message .= "------------------------------------\n";
-    $message .= str_pad("Nama Pemesan:", $padWidth, ' ', STR_PAD_RIGHT) . ($data_order->customer->full_name ?? 'Pelanggan') . "\n";
-    $message .= str_pad("Telepon:", $padWidth, ' ', STR_PAD_RIGHT) . ($data_order->customer->phone ?? '-') . "\n";
-    $message .= str_pad("Pengiriman:", $padWidth, ' ', STR_PAD_RIGHT) . "{$alamatLengkap}\n\n";
-
-
-    // --- Detail Item (Looping) ---
-    $message .= "*[ B. DAFTAR ITEM PESANAN ]* ({$data_order->items->count()} Jenis)\n";
-    $message .= "------------------------------------\n";
-
-    // Lebar padding untuk detail item (misal: 10 karakter untuk label 'Qty', 'Varian')
-    $itemPadWidth = 10; 
-
-    foreach ($data_order->items as $index => $item) {
-        $itemTotal = $item->line_total_after_discount ?? $item->line_total_before_discount;
-        
-        $message .= "\n";
-        $message .= "*" . ($index + 1) . ". {$item->product_name}*\n";
-        
-        // Tambahkan nama varian
-        if (!empty($item->variant_name)) {
-            $message .= " " . str_pad("Varian:", $itemPadWidth, ' ', STR_PAD_RIGHT) . $item->variant_name . "\n";
-        }
-        
-        // Tambahkan Qty
-        $message .= " " . str_pad("Qty:", $itemPadWidth, ' ', STR_PAD_RIGHT) . $item->line_quantity . "\n";
-        
-        // Tambahkan Subtotal
-        $message .= " " . str_pad("Subtotal:", $itemPadWidth, ' ', STR_PAD_RIGHT) . "Rp " . number_format($itemTotal, 0, ',', '.') . "\n";
-    }
-
-    // --- Rincian Biaya ---
-    $shipping = $data_order->shipping_cost ?? 0;
-    $discount = $data_order->discount_total ?? 0;
-    
-    // Lebar padding yang lebih lebar untuk rincian biaya agar angka sejajar
-    $summaryPadWidth = 20;
-
-    $message .= "\n\n";
-    $message .= "*[ C. REKAPITULASI BIAYA ]*\n";
-    $message .= "------------------------------------\n";
-    
-    $message .= str_pad("Subtotal Produk:", $summaryPadWidth, ' ', STR_PAD_RIGHT) . "Rp " . number_format($totalItemPrice, 0, ',', '.') . "\n";
-    
-    if ($discount > 0) {
-        $message .= str_pad("Diskon:", $summaryPadWidth, ' ', STR_PAD_RIGHT) . "-Rp " . number_format($discount, 0, ',', '.') . "\n";
-    }
-    
-    $message .= str_pad("Biaya Kirim:", $summaryPadWidth, ' ', STR_PAD_RIGHT) . "Rp " . number_format($shipping, 0, ',', '.') . "\n";
-    $message .= "------------------------------------\n";
-    
-    $message .= str_pad("*TOTAL TAGIHAN:*", $summaryPadWidth, ' ', STR_PAD_RIGHT) . "*Rp " . number_format($data_order->total_amount, 0, ',', '.') . "*\n";
-    $message .= "====================================\n\n";
-
-    // --- Penutup ---
-    $message .= "Mohon segera tindak lanjuti pesanan ini.\n";
-    $message .= "Terima kasih.";
-
-    // Kirim notifikasi
-    $this->sendWhatsAppNotification("085708810388", $message);
-}
-
-
-    function sendWhatsAppNotification($phoneNumber, $message)
-    {
-        $apiKey = env('WA_API_KEY');
-        $apiUrl = env('WA_API_URL');
-        try {
-            $response = Http::withHeaders([
-                'Authorization' => $apiKey,
-            ])->post($apiUrl, [
-                'recipient_type' => 'individual',
-                'to' => $phoneNumber,
-                'type' => 'text',
-                'text' => [
-                    'body' => $message
-                ]
-            ]);
-            return $response;
-        } catch (\Throwable $th) {
-            return $th;
-        }
-    }
 }

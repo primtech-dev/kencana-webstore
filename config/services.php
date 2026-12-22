@@ -54,7 +54,12 @@ return [
     'whatsapp' => [
         'api_key' => env('WA_API_KEY'),
         'api_url' => env('WA_API_URL'),
+        // Nomor cadangan penerima notifikasi order bila cabang belum mengisi nomornya di backoffice
+        'admin_fallback' => env('WA_ADMIN_FALLBACK'),
     ],
+
+    // URL backoffice (tautan di notifikasi WhatsApp ke admin cabang)
+    'backoffice_url' => env('APP_URL_BE'),
 
     // Akun demo untuk review payment gateway: OTP tetap, tanpa kirim WhatsApp.
     'demo_account' => [
