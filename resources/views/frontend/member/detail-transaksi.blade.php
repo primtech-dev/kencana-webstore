@@ -30,6 +30,11 @@
     $meta = app(\App\Services\MidtransService::class)->metaOf($transaction);
     $paymentType = OrderPresenter::paymentType($meta['midtrans']['payment_type'] ?? null);
 
+    // Pelanggan sudah memilih metode di Midtrans (transaksi pending) -> boleh menggantinya.
+    $canChangeMethod = $status === 'pending'
+        && $paymentStatus === 'pending'
+        && ($meta['midtrans']['transaction_status'] ?? null) === 'pending';
+
     $orderSteps = ['pending' => 'Dipesan', 'paid' => 'Dibayar', 'processing' => 'Diproses', 'shipped' => 'Dikirim', 'complete' => 'Selesai'];
     $orderStepKeys = array_keys($orderSteps);
     $currentStepIndex = array_search($status, $orderStepKeys);
@@ -38,6 +43,11 @@
     $paymentDeadline = $transaction->placed_at ? $transaction->placed_at->copy()->addHours(24) : null;
     $address = $transaction->address;
     $discount = (float) $transaction->discount_total;
+
+    // Pesan pembeli (saat checkout) dan riwayat status + pesan dari toko (backoffice/sistem).
+    $customerNote = trim((string) ($meta['customer_note'] ?? ''));
+    $histories = $transaction->statusHistories;
+    $latestStoreMessage = $histories->first(fn ($h) => filled($h->note) && $h->user_id !== null);
 @endphp
 
 <section class="container px-4 lg:px-[7%] mx-auto mt-6 sm:mt-10 mb-10 sm:mb-16">
@@ -88,6 +98,18 @@
                     @endif
                 </div>
 
+                {{-- Pesan terbaru dari toko --}}
+                @if ($latestStoreMessage)
+                    <div class="flex items-start gap-3 rounded-xl border border-sky-200 bg-sky-50 p-4 text-sky-900">
+                        <i class="fas fa-comment-dots mt-0.5 text-lg"></i>
+                        <div class="min-w-0">
+                            <p class="text-xs font-bold uppercase tracking-wide text-sky-700">Pesan dari toko</p>
+                            <p class="mt-0.5 whitespace-pre-line break-words text-sm">{{ $latestStoreMessage->note }}</p>
+                            <p class="mt-1 text-xs text-sky-700">{{ $latestStoreMessage->created_at?->translatedFormat('d M Y, H:i') }}</p>
+                        </div>
+                    </div>
+                @endif
+
                 {{-- Progress --}}
                 @if (!in_array($status, ['cancelled', 'return']))
                     <div class="rounded-xl border border-gray-100 bg-white p-4 sm:p-6 shadow-sm">
@@ -135,6 +157,42 @@
                         </div>
                     @endforeach
                 </div>
+
+                {{-- Pesan pembeli --}}
+                @if ($customerNote !== '')
+                    <div class="rounded-xl border border-gray-100 bg-white p-4 sm:p-5 shadow-sm">
+                        <h2 class="mb-3 flex items-center border-b pb-3 text-base font-bold text-gray-800">
+                            <i class="fas fa-comment mr-2 text-primary"></i> Pesan Anda untuk Penjual
+                        </h2>
+                        <p class="whitespace-pre-line break-words text-sm leading-relaxed text-gray-700">{{ $customerNote }}</p>
+                    </div>
+                @endif
+
+                {{-- Riwayat status & pesan dari toko --}}
+                @if ($histories->isNotEmpty())
+                    <div class="rounded-xl border border-gray-100 bg-white p-4 sm:p-6 shadow-sm">
+                        <h2 class="mb-4 flex items-center border-b pb-3 text-base sm:text-lg font-bold text-gray-800">
+                            <i class="fas fa-history mr-2 text-primary"></i> Riwayat Status
+                        </h2>
+                        <ol class="relative space-y-5 border-l-2 border-gray-100 pl-5">
+                            @foreach ($histories as $h)
+                                @php $hv = OrderPresenter::status($h->to_status); @endphp
+                                <li class="relative">
+                                    <span class="absolute -left-[27px] top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full ring-4 ring-white {{ $loop->first ? 'bg-primary' : 'bg-gray-300' }}"></span>
+                                    <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                        <span class="inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold ring-1 ring-inset {{ $hv['badge'] }}">{{ $hv['short'] }}</span>
+                                        <span class="text-xs text-gray-500">{{ $h->created_at?->translatedFormat('d M Y, H:i') }}</span>
+                                    </div>
+                                    @if (filled($h->note))
+                                        <p class="mt-1.5 whitespace-pre-line break-words rounded-lg bg-gray-50 px-3 py-2 text-sm text-gray-700">
+                                            <span class="font-semibold text-gray-800">{{ $h->user_id ? 'Toko' : 'Sistem' }}:</span> {{ $h->note }}
+                                        </p>
+                                    @endif
+                                </li>
+                            @endforeach
+                        </ol>
+                    </div>
+                @endif
 
                 {{-- Pengiriman: asal & tujuan --}}
                 <div class="grid gap-5 sm:grid-cols-2">
@@ -205,6 +263,12 @@
                                 class="block w-full rounded-xl bg-primary py-3.5 text-center font-extrabold text-white shadow-md hover:bg-primary-dark transition">
                                 <i class="fas fa-credit-card mr-2"></i> Lanjutkan Pembayaran
                             </a>
+                            @if ($canChangeMethod)
+                                <button type="button" onclick="toggleModal('modalChangeMethod')"
+                                    class="w-full rounded-xl border border-primary py-3 text-sm font-bold text-primary hover:bg-primary/5 transition">
+                                    <i class="fas fa-exchange-alt mr-2"></i> Ganti Metode Pembayaran
+                                </button>
+                            @endif
                         @elseif ($status === 'shipped')
                             <button onclick="toggleModal('modalConfirm')" class="w-full rounded-xl bg-indigo-600 py-3.5 font-extrabold text-white shadow-md hover:bg-indigo-700 transition">
                                 <i class="fas fa-check-double mr-2"></i> Konfirmasi Pesanan Diterima
@@ -223,6 +287,10 @@
         </div>
     </div>
 </section>
+
+@if ($canChangeMethod)
+    @include('frontend.components.change-payment-method-modal', ['order' => $transaction, 'paymentType' => $paymentType])
+@endif
 
 {{-- Modal konfirmasi pesanan diterima --}}
 <div id="modalConfirm" class="fixed inset-0 z-[100] hidden items-center justify-center bg-black/60 backdrop-blur-sm p-4">

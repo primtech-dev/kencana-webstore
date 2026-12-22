@@ -200,6 +200,7 @@ Route::middleware(['auth:customer'])->group(function () {
 
     Route::get('/pembayaran/{order_no}', [PaymentController::class, 'show'])->name('payment.show');
     Route::post('/pembayaran/{order_no}/token', [PaymentController::class, 'token'])->name('payment.token');
+    Route::post('/pembayaran/{order_no}/ganti-metode', [PaymentController::class, 'changeMethod'])->name('payment.change-method');
 
     Route::group(['prefix' => 'history-transactions'], function () {
         Route::get('/', [HistoryTransactionController::class, 'index'])->name('history.transactions.index');

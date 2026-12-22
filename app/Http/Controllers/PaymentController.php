@@ -6,6 +6,7 @@ use App\Jobs\SendPaymentSuccessNotification;
 use App\Models\Order;
 use App\Services\BranchOrderNotifier;
 use App\Services\MidtransService;
+use App\Services\PaymentMethodChangeException;
 use App\Services\StockReservation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -54,6 +55,35 @@ class PaymentController extends Controller
         }
     }
 
+    /**
+     * Ganti metode pembayaran: transaksi pending lama dibatalkan di Midtrans, lalu pelanggan memilih
+     * metode baru di halaman pembayaran (Snap token baru dengan order_id Midtrans baru).
+     */
+    public function changeMethod(string $order_no)
+    {
+        $order = Order::where('order_no', $order_no)
+            ->where('customer_id', Auth::guard('customer')->id())
+            ->firstOrFail();
+
+        try {
+            $changed = $this->midtrans->prepareMethodChange($order);
+        } catch (PaymentMethodChangeException $e) {
+            return redirect()->route('history.transactions.show', $order->order_no)->with('error', $e->getMessage());
+        } catch (\Throwable $e) {
+            Log::error('Change payment method failed: ' . $e->getMessage());
+
+            return redirect()->route('history.transactions.show', $order->order_no)
+                ->with('error', 'Gagal mengganti metode pembayaran. Silakan coba lagi.');
+        }
+
+        return redirect()->route('payment.show', $order->order_no)->with(
+            'success',
+            $changed
+                ? 'Metode pembayaran sebelumnya sudah dibatalkan. Silakan pilih metode pembayaran yang baru.'
+                : 'Anda belum memilih metode pembayaran. Silakan pilih metode di bawah ini.'
+        );
+    }
+
     public function notification(Request $request)
     {
         $data = $request->all();
@@ -62,7 +92,9 @@ class PaymentController extends Controller
             return response()->json(['message' => 'Invalid signature'], 403);
         }
 
-        $orderNo = (string) ($data['order_id'] ?? '');
+        // order_id Midtrans = order_no, atau "{order_no}-{n}" setelah pelanggan mengganti metode bayar.
+        $gatewayId = (string) ($data['order_id'] ?? '');
+        $orderNo = MidtransService::orderNoFromGatewayId($gatewayId);
         $existing = Order::where('order_no', $orderNo)->first();
 
         if (!$existing) {
@@ -70,6 +102,15 @@ class PaymentController extends Controller
             // dashboard Midtrans memakai order dummy). Balas 200 agar Midtrans tidak mengulang kirim.
             Log::info('Midtrans notification for unknown order ignored: ' . ($data['order_id'] ?? '-'));
             return response()->json(['message' => 'Order not found, ignored']);
+        }
+
+        // Notifikasi percobaan pembayaran yang sudah diganti (mis. 'expire'/'cancel' akibat ganti metode)
+        // tidak boleh mengubah order. Hanya notifikasi LUNAS dari percobaan lama yang tetap diproses,
+        // karena uang pelanggan sudah masuk.
+        $isStaleAttempt = $gatewayId !== $this->midtrans->gatewayOrderId($existing);
+        if ($isStaleAttempt && !$this->midtrans->isPaidStatus($data)) {
+            Log::info('Midtrans notification for replaced payment attempt ignored: ' . $gatewayId);
+            return response()->json(['message' => 'Replaced payment attempt, ignored']);
         }
 
         // Dokumentasi Midtrans: notifikasi yang menyatakan lunas, atau yang membalik order lunas
@@ -80,7 +121,7 @@ class PaymentController extends Controller
 
         if ($needsConfirm) {
             try {
-                $remote = $this->midtrans->fetchStatus($orderNo);
+                $remote = $this->midtrans->fetchStatus($gatewayId);
             } catch (\Throwable $e) {
                 // 503 -> Midtrans mengulang kirim notifikasi (sampai 4x).
                 Log::error('Midtrans status check failed: ' . $e->getMessage());
@@ -88,7 +129,7 @@ class PaymentController extends Controller
             }
 
             if ($remote === null) {
-                Log::warning('Midtrans notification not confirmed by Status API: ' . $orderNo);
+                Log::warning('Midtrans notification not confirmed by Status API: ' . $gatewayId);
                 return response()->json(['message' => 'Transaction not found at Midtrans, ignored']);
             }
 
@@ -107,8 +148,9 @@ class PaymentController extends Controller
         $fraud = $data['fraud_status'] ?? null;
         $isPaidNotification = $this->midtrans->isPaidStatus($data);
         $becamePaid = false;
+        $currentGatewayId = null;
 
-        DB::transaction(function () use ($data, $status, $fraud, $isPaidNotification, $orderNo, &$becamePaid) {
+        DB::transaction(function () use ($data, $status, $fraud, $isPaidNotification, $orderNo, $isStaleAttempt, &$becamePaid, &$currentGatewayId) {
             // Kunci baris order agar notifikasi yang datang bersamaan diproses berurutan.
             $order = Order::where('order_no', $orderNo)->lockForUpdate()->first();
 
@@ -194,6 +236,11 @@ class PaymentController extends Controller
                 ]);
             }
 
+            if ($becamePaid && $isStaleAttempt) {
+                // Lunas lewat percobaan lama: percobaan baru yang masih menunggu ditutup agar tidak dibayar dua kali.
+                $currentGatewayId = $this->midtrans->gatewayOrderId($order);
+            }
+
             if ($becamePaid) {
                 // Job diantre setelah commit dan dikirim di luar request, agar webhook membalas cepat
                 // (Midtrans menyarankan respons < 5 detik).
@@ -205,6 +252,16 @@ class PaymentController extends Controller
                 dispatch(fn () => app(BranchOrderNotifier::class)->notify($orderId, 'paid'))->afterResponse();
             }
         });
+
+        if ($currentGatewayId !== null) {
+            dispatch(function () use ($currentGatewayId) {
+                try {
+                    $this->midtrans->expireTransaction($currentGatewayId);
+                } catch (\Throwable $e) {
+                    Log::warning('Failed to expire superseded Midtrans attempt ' . $currentGatewayId . ': ' . $e->getMessage());
+                }
+            })->afterResponse();
+        }
 
         return response()->json(['message' => 'OK']);
     }

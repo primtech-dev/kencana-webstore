@@ -49,6 +49,8 @@
             <form id="addressForm" action="{{ route('member.addresses.store') }}" method="POST" class="grid grid-cols-1 gap-4 border-t pt-5">
                 @csrf
                 <input type="hidden" name="_method" value="POST" id="formMethod">
+                {{-- Diisi skrip halaman yang mengirim form lewat AJAX (mis. checkout) --}}
+                <div id="addressFormErrors" class="hidden rounded-lg bg-red-100 p-3 text-sm text-red-700"></div>
                 <input type="hidden" name="latitude" id="inputLatitude" value="-6.2088">
                 <input type="hidden" name="longitude" id="inputLongitude" value="106.8456">
 
@@ -76,7 +78,7 @@
                     <input type="text" id="postal_code" name="postal_code" placeholder="Kode Pos" class="border border-gray-300 rounded-md p-2 text-sm" required>
                 </div>
 
-                <button type="submit" class="w-full py-3 rounded-lg bg-primary text-white font-bold text-lg shadow-lg">
+                <button type="submit" id="addressFormSubmit" class="w-full py-3 rounded-lg bg-primary text-white font-bold text-lg shadow-lg disabled:opacity-60">
                     Simpan Alamat
                 </button>
             </form>

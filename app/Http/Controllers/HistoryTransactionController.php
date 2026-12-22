@@ -8,6 +8,7 @@ use App\Models\Reviews;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 use Intervention\Image\Drivers\Gd\Driver;
@@ -88,7 +89,7 @@ class HistoryTransactionController extends Controller
         // Cari transaksi berdasarkan order_no dan pastikan milik customer yang sedang login
         $transaction = Order::where('order_no', $order_no)
             ->where('customer_id', $customerId)
-            ->with(['items.product.images', 'branch', 'address', 'customer'])
+            ->with(['items.product.images', 'branch', 'address', 'customer', 'statusHistories'])
             ->firstOrFail();
 
         return view('frontend.member.detail-transaksi', [
@@ -107,9 +108,22 @@ class HistoryTransactionController extends Controller
 
         // Perbarui status transaksi menjadi 'complete' jika saat ini berstatus 'shipped'
         if ($transaction->status === 'shipped') {
+            $fromStatus = $transaction->status;
             $transaction->status = 'complete';
             $transaction->updated_at = now();
             $transaction->save();
+
+            // Catat di riwayat status yang sama dengan backoffice (tabel dibuat oleh migrasi backoffice).
+            if (Schema::hasTable('order_status_histories')) {
+                DB::table('order_status_histories')->insert([
+                    'order_id' => $transaction->id,
+                    'from_status' => $fromStatus,
+                    'to_status' => 'complete',
+                    'user_id' => null,
+                    'note' => 'Pesanan dikonfirmasi diterima oleh pelanggan',
+                    'created_at' => now(),
+                ]);
+            }
 
             return redirect()->route('history.transactions.show', ['order_no' => $order_no])
                 ->with('success', 'Transaksi telah ditandai sebagai selesai.');

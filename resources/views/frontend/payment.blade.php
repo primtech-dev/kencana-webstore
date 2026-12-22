@@ -1,6 +1,13 @@
 @extends('frontend.components.layout')
 
 @section('content')
+@php
+    $payMeta = app(\App\Services\MidtransService::class)->metaOf($order);
+    // Pelanggan sudah memilih metode di Midtrans (transaksi pending) -> boleh menggantinya.
+    $canChangeMethod = $order->status === 'pending'
+        && $order->payment_status === 'pending'
+        && ($payMeta['midtrans']['transaction_status'] ?? null) === 'pending';
+@endphp
 <section class="min-h-screen pt-8 pb-16 bg-gray-50">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
 
@@ -46,6 +53,13 @@
                 Pilih Metode &amp; Bayar
             </button>
             <p id="pay-error" class="text-sm text-red-600 mt-3 hidden"></p>
+
+            @if ($canChangeMethod)
+                <button type="button" onclick="toggleModal('modalChangeMethod')"
+                    class="w-full mt-3 py-3 rounded-lg border border-primary text-primary font-bold hover:bg-primary/5 transition">
+                    <i class="fas fa-exchange-alt mr-2"></i> Ganti Metode Pembayaran
+                </button>
+            @endif
         </div>
 
         <p class="text-center text-sm mt-6">
@@ -53,11 +67,26 @@
         </p>
     </div>
 </section>
+
+@if ($canChangeMethod)
+    @include('frontend.components.change-payment-method-modal', [
+        'order' => $order,
+        'paymentType' => \App\Support\OrderPresenter::paymentType($payMeta['midtrans']['payment_type'] ?? null),
+    ])
+@endif
 @endsection
 
 @push('scripts')
 <script src="{{ $snapJsUrl }}" data-client-key="{{ $clientKey }}"></script>
 <script>
+    function toggleModal(id) {
+        const modal = document.getElementById(id);
+        const opening = modal.classList.contains('hidden');
+        modal.classList.toggle('hidden', !opening);
+        modal.classList.toggle('flex', opening);
+        document.body.style.overflow = opening ? 'hidden' : 'auto';
+    }
+
     document.addEventListener('DOMContentLoaded', function() {
         const btn = document.getElementById('pay-button');
         const err = document.getElementById('pay-error');
