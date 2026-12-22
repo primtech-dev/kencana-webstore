@@ -104,6 +104,11 @@ class BranchOrderNotifier
             $msg .= "- {$item->product_name} x{$item->line_quantity}\n";
         }
 
+        $customerNote = trim((string) (($order->meta ?? [])['customer_note'] ?? ''));
+        if ($customerNote !== '') {
+            $msg .= "\n*Pesan pelanggan:*\n" . $customerNote . "\n";
+        }
+
         $msg .= "\n*Total: " . $rp($order->total_amount) . "*\n";
         $msg .= 'Pembayaran: ' . ($order->paymentMethod->name ?? '-') . "\n\n";
         $msg .= $kind === 'paid' ? "Segera proses dan kirim pesanan ini.\n" : "Mohon konfirmasi pembayaran pesanan ini.\n";

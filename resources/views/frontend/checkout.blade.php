@@ -20,19 +20,18 @@
         <div class="p-5 space-y-4 max-h-[70vh] overflow-y-auto">
             <input type="hidden" id="selected-branch-id">
 
-            <button class="w-full py-2 rounded-lg border border-dashed border-primary text-primary font-bold text-md hover:bg-primary/10 transition mb-4">
-                <a href="{{route('member.addresses.index')}}" class="text-gray-400 hover:text-primary transition">
-                    <i class="fas fa-plush text-xl text-gray-400 hover:text-primary transition"></i>
-                    Tambah Alamat Baru
-                </a>
+            <button type="button" class="open-add-address-btn w-full py-2 rounded-lg border border-dashed border-primary text-primary font-bold text-md hover:bg-primary/10 transition mb-4">
+                <i class="fas fa-plus mr-1"></i> Tambah Alamat Baru
             </button>
 
+            <div id="address-options-list" class="space-y-4">
             @forelse ($customer_addresses as $address)
             <div class="border border-gray-200 rounded-lg p-4 flex justify-between items-center transition hover:shadow-md address-option cursor-pointer"
                 data-address-id="{{ $address->id }}"
                 data-address-label="{{ $address->label ?? 'Alamat' }}"
                 data-address-recipient="{{ $address->customer->full_name ?? 'N/A' }} ({{ $address->phone ?? 'N/A' }})"
                 data-address-detail="{{ $address->street ?? 'Alamat lengkap belum terisi' }}, {{ $address->city }}, {{ $address->province }} {{ $address->postal_code }}"
+                data-address-default="{{ $address->is_default ? '1' : '0' }}"
                 data-lat="{{ $address->latitude ?? '0' }}"
                 data-lng="{{ $address->longitude ?? '0' }}">
 
@@ -54,8 +53,9 @@
                 </div>
             </div>
             @empty
-            <p class="text-center text-gray-500 py-4">Belum ada alamat yang tersimpan.</p>
+            <p id="address-empty-note" class="text-center text-gray-500 py-4">Belum ada alamat yang tersimpan.</p>
             @endforelse
+            </div>
 
         </div>
 
@@ -105,8 +105,8 @@
                         <div class="flex justify-between items-center pb-4 border-b border-gray-100 mb-4">
                             <h2 class="text-lg font-bold text-gray-800">Alamat Tujuan Pengiriman</h2>
                             {{-- Button ini akan membuka modal pemilihan alamat untuk SEMUA pengiriman --}}
-                            <button type="button" class="text-primary font-bold text-sm hover:underline select-address-btn" data-branch-id="0">
-                                Pilih Alamat Lain
+                            <button type="button" class="text-primary font-bold text-sm hover:underline select-address-btn" data-branch-id="0" id="select-address-btn-label">
+                                {{ $customer_addresses->isEmpty() ? 'Tambah Alamat' : 'Pilih Alamat Lain' }}
                             </button>
                         </div>
 
@@ -130,6 +130,9 @@
                             @else
                             <div class="text-center text-red-500">
                                 <p class="font-semibold">⚠️ Mohon Pilih Alamat Pengiriman.</p>
+                                <button type="button" class="open-add-address-btn mt-3 inline-flex items-center rounded-lg bg-primary px-4 py-2 text-sm font-bold text-white hover:bg-orange-600 transition">
+                                    <i class="fas fa-plus mr-2"></i> Tambah Alamat Pengiriman
+                                </button>
                             </div>
                             @endif
                         </div>
@@ -261,6 +264,15 @@
                         @endforeach
 
                         <div class="border-t border-gray-100 pt-4 mt-4">
+                            <label for="branch-note-{{ $branchId }}" class="mb-1 block text-sm font-semibold text-gray-700">
+                                <i class="fas fa-comment-dots mr-1 text-primary"></i> Pesan untuk penjual <span class="font-normal text-gray-500">(opsional)</span>
+                            </label>
+                            <textarea id="branch-note-{{ $branchId }}" name="branch_notes[{{ $branchId }}]" rows="2" maxlength="500"
+                                placeholder="Contoh: tolong dikemas rapi, kirim sore hari, titip ke satpam."
+                                class="w-full rounded-lg border border-gray-300 p-3 text-sm outline-none focus:border-primary">{{ old('branch_notes.' . $branchId) }}</textarea>
+                        </div>
+
+                        <div class="border-t border-gray-100 pt-4 mt-4">
                             <div class="flex justify-between items-start pt-4 text-sm flex-wrap">
                                 <div class="flex items-center space-x-2 mb-2 sm:mb-0">
                                     <i class="fas fa-shield-alt text-blue-500"></i>
@@ -333,14 +345,21 @@
     </div>
 </section>
 
+@push('meta')
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="" />
+@endpush
+
+{{-- Modal peta + form alamat: dipakai untuk tambah alamat langsung dari checkout (tanpa pindah ke profil) --}}
+@include('frontend.components.map-modal')
+
+@push('scripts')
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
 <script>
     document.addEventListener('DOMContentLoaded', function() {
         // --- Referensi DOM ---
-        const addModal = document.getElementById('add-address-modal');
-        const addModalContent = document.getElementById('add-modal-content');
         const selectAddressModal = document.getElementById('select-address-modal');
         const selectAddressContent = document.getElementById('select-modal-content');
-        const addressOptions = document.querySelectorAll('.address-option');
+        const addressList = document.getElementById('address-options-list');
         const selectAddressBtns = document.querySelectorAll('.select-address-btn');
         const confirmSelectAddressBtn = document.getElementById('confirm-select-address');
         const deliveryModeBtns = document.querySelectorAll('.delivery-mode-btn');
@@ -354,47 +373,31 @@
 
         // PENTING: Ambil referensi ke SATU-SATUNYA blok alamat di luar loop
         const mainAddressDisplay = document.getElementById('main-address-display');
+        const selectAddressBtnLabel = document.getElementById('select-address-btn-label');
 
-        window.openAddAddressModal = function() {
-            addModal.classList.remove('pointer-events-none', 'opacity-0');
-            addModal.classList.add('opacity-100');
-            addModalContent.classList.remove('translate-y-[-20px]');
-            addModalContent.classList.add('translate-y-0');
-            document.body.style.overflow = 'hidden';
+        const allAddressOptions = () => document.querySelectorAll('#address-options-list .address-option');
+
+        function markOption(option, selected) {
+            const icon = option.querySelector('.check-icon');
+            option.classList.toggle('border-primary', selected);
+            option.classList.toggle('bg-primary/5', selected);
+            icon.classList.toggle('text-primary', selected);
+            icon.classList.toggle('text-gray-300', !selected);
         }
 
-        window.closeAddAddressModal = function() {
-            addModal.classList.remove('opacity-100');
-            addModal.classList.add('opacity-0');
-            addModalContent.classList.remove('translate-y-0');
-            addModalContent.classList.add('translate-y-[-20px]');
-
-            setTimeout(() => {
-                addModal.classList.add('pointer-events-none');
-                document.body.style.overflow = '';
-            }, 300);
-        }
-
-        window.openSelectAddressModal = function(initialBranchId) {
+        window.openSelectAddressModal = function() {
             selectAddressModal.classList.remove('pointer-events-none', 'opacity-0');
             selectAddressModal.classList.add('opacity-100');
             selectAddressContent.classList.remove('translate-y-[-20px]');
             selectAddressContent.classList.add('translate-y-0');
             document.body.style.overflow = 'hidden';
 
-            let currentSelectedId = mainAddressDisplay ? mainAddressDisplay.getAttribute('data-selected-address-id') : '0';
+            const currentSelectedId = mainAddressDisplay.getAttribute('data-selected-address-id');
 
-            addressOptions.forEach(option => {
-                option.classList.remove('border-primary', 'bg-primary/5');
-                option.querySelector('.check-icon').classList.remove('text-primary');
-                option.querySelector('.check-icon').classList.add('text-gray-300');
-
-                if (option.getAttribute('data-address-id') == currentSelectedId) {
-                    option.classList.add('border-primary', 'bg-primary/5');
-                    option.querySelector('.check-icon').classList.add('text-primary');
-                    option.querySelector('.check-icon').classList.remove('text-gray-300');
-                    currentSelectedAddress = option;
-                }
+            allAddressOptions().forEach(option => {
+                const selected = option.getAttribute('data-address-id') == currentSelectedId;
+                markOption(option, selected);
+                if (selected) currentSelectedAddress = option;
             });
         }
 
@@ -521,82 +524,329 @@
         });
 
         // --- EVENT LISTENER PILIH ALAMAT (Modal Address) ---
+        // Tombol header: belum punya alamat -> langsung buka form tambah alamat.
         selectAddressBtns.forEach(button => {
             button.addEventListener('click', function() {
-                openSelectAddressModal('0'); // Gunakan dummy ID 0
+                if (allAddressOptions().length === 0) {
+                    openAddAddress();
+                } else {
+                    openSelectAddressModal();
+                }
             });
         });
 
-        addressOptions.forEach(option => {
-            option.addEventListener('click', function() {
-                addressOptions.forEach(btn => {
-                    btn.classList.remove('border-primary', 'bg-primary/5');
-                    btn.querySelector('.check-icon').classList.remove('text-primary');
-                    btn.querySelector('.check-icon').classList.add('text-gray-300');
-                });
-                this.classList.add('border-primary', 'bg-primary/5');
-                this.querySelector('.check-icon').classList.add('text-primary');
-                this.querySelector('.check-icon').classList.remove('text-gray-300');
+        // Delegasi klik: opsi alamat bisa bertambah setelah halaman dimuat (alamat baru dari form).
+        addressList.addEventListener('click', function(e) {
+            const option = e.target.closest('.address-option');
+            if (!option) return;
 
-                currentSelectedAddress = this;
-            });
+            allAddressOptions().forEach(o => markOption(o, false));
+            markOption(option, true);
+            currentSelectedAddress = option;
         });
 
-        // Konfirmasi dan Terapkan Alamat dari Modal
-        confirmSelectAddressBtn.addEventListener('click', function() {
-            const selectedAddress = currentSelectedAddress || document.querySelector('.address-option.border-primary');
-
-            if (!selectedAddress) {
-                alert('Mohon pilih salah satu alamat.');
-                return;
-            }
-
+        // Terapkan alamat (elemen .address-option) ke blok alamat utama + hitung ulang jarak/biaya.
+        function applyAddress(selectedAddress) {
             const addressId = selectedAddress.getAttribute('data-address-id');
-            const addressLabel = selectedAddress.getAttribute('data-address-label');
-            const addressRecipient = selectedAddress.getAttribute('data-address-recipient');
-            const addressDetail = selectedAddress.getAttribute('data-address-detail');
             const customerLat = selectedAddress.getAttribute('data-lat');
             const customerLng = selectedAddress.getAttribute('data-lng');
 
-            // 🟢 FUNGSI UTAMA BERGANTI: Update HANYA BLOK ALAMAT UTAMA
             mainAddressDisplay.setAttribute('data-selected-address-id', addressId);
             mainAddressDisplay.setAttribute('data-lat', customerLat);
             mainAddressDisplay.setAttribute('data-lng', customerLng);
             mainAddressDisplay.classList.remove('border-gray-300');
             mainAddressDisplay.classList.add('border-primary');
 
-            // Update detail yang ditampilkan (inner HTML)
-            const isDefault = selectedAddress.querySelector('.text-xs.bg-primary') ? '<span class="text-xs bg-primary text-white px-2 py-0.5 rounded-full ml-2">Utama</span>' : '';
-            mainAddressDisplay.innerHTML = `
-                <div class="flex items-start space-x-3">
-                    <i class="fas fa-home text-gray-700 mt-1 flex-shrink-0"></i>
-                    <div class="address-details">
-                        <p class="font-bold text-gray-800 address-label">${addressLabel} ${isDefault}</p>
-                        <p class="text-sm text-gray-700 address-recipient">${addressRecipient}</p>
-                        <p class="text-sm text-gray-800 address-detail">${addressDetail}</p>
-                    </div>
-                </div>
-            `;
+            // Bangun lewat DOM API (textContent) agar isi alamat tidak diperlakukan sebagai HTML.
+            const row = document.createElement('div');
+            row.className = 'flex items-start space-x-3';
+            const icon = document.createElement('i');
+            icon.className = 'fas fa-home text-gray-700 mt-1 flex-shrink-0';
+            const info = document.createElement('div');
+            info.className = 'address-details';
 
-            // 3. Update SEMUA Delivery Block (jarak dan biaya)
+            const label = document.createElement('p');
+            label.className = 'font-bold text-gray-800 address-label';
+            label.textContent = selectedAddress.getAttribute('data-address-label') + ' ';
+            if (selectedAddress.getAttribute('data-address-default') === '1') {
+                const badge = document.createElement('span');
+                badge.className = 'text-xs bg-primary text-white px-2 py-0.5 rounded-full ml-2';
+                badge.textContent = 'Utama';
+                label.appendChild(badge);
+            }
+            const recipient = document.createElement('p');
+            recipient.className = 'text-sm text-gray-700 address-recipient';
+            recipient.textContent = selectedAddress.getAttribute('data-address-recipient');
+            const detail = document.createElement('p');
+            detail.className = 'text-sm text-gray-800 address-detail';
+            detail.textContent = selectedAddress.getAttribute('data-address-detail');
+
+            info.append(label, recipient, detail);
+            row.append(icon, info);
+            mainAddressDisplay.replaceChildren(row);
+
+            if (selectAddressBtnLabel) selectAddressBtnLabel.textContent = 'Pilih Alamat Lain';
+
+            // Update SEMUA Delivery Block (jarak dan biaya)
             document.querySelectorAll('.delivery-block').forEach(deliveryBlock => {
                 const id = deliveryBlock.getAttribute('data-branch-id');
                 const branchLat = deliveryBlock.getAttribute('data-branch-lat');
                 const branchLng = deliveryBlock.getAttribute('data-branch-lng');
                 const currentMode = deliveryBlock.getAttribute('data-mode');
 
-                // Update jarak di blok masing-masing
                 updateDistanceDisplay(id, customerLat, customerLng, branchLat, branchLng);
 
-                // Update biaya hanya jika mode saat ini adalah 'delivery'
-                if (currentMode === 'delivery') {
-                    updateShippingCostDisplay(id, DEFAULT_DELIVERY_COST, 'delivery');
-                } else {
-                    updateShippingCostDisplay(id, 0, 'pickup');
-                }
+                // Biaya hanya diperbarui jika mode saat ini 'delivery'
+                updateShippingCostDisplay(id, currentMode === 'delivery' ? DEFAULT_DELIVERY_COST : 0, currentMode === 'delivery' ? 'delivery' : 'pickup');
             });
+        }
 
+        // Konfirmasi dan Terapkan Alamat dari Modal
+        confirmSelectAddressBtn.addEventListener('click', function() {
+            const selectedAddress = currentSelectedAddress || document.querySelector('#address-options-list .address-option.border-primary');
+
+            if (!selectedAddress) {
+                alert('Mohon pilih salah satu alamat.');
+                return;
+            }
+
+            applyAddress(selectedAddress);
             closeSelectAddressModal();
+        });
+
+        // --- TAMBAH ALAMAT BARU LANGSUNG DARI CHECKOUT ---
+        const mapModal = document.getElementById('mapModal');
+        const closeMapBtn = document.getElementById('closeMapModal');
+        const addressForm = document.getElementById('addressForm');
+        const addressFormErrors = document.getElementById('addressFormErrors');
+        const addressFormSubmit = document.getElementById('addressFormSubmit');
+        const searchInput = document.getElementById('addressSearchInput');
+        const searchBtn = document.getElementById('searchAddressBtn');
+        const currentLocationBtn = document.getElementById('getCurrentLocationBtn');
+        const fieldLat = document.getElementById('inputLatitude');
+        const fieldLng = document.getElementById('inputLongitude');
+        const fieldStreet = document.getElementById('street');
+        const fieldCity = document.getElementById('city');
+        const fieldProvince = document.getElementById('province');
+        const fieldZip = document.getElementById('postal_code');
+
+        const DEFAULT_MAP_LAT = -6.2088;
+        const DEFAULT_MAP_LNG = 106.8456;
+        let map = null;
+        let marker = null;
+        let locationChosen = false; // true setelah pelanggan mencari / menggeser penanda / memakai lokasi saat ini
+
+        function initMap(lat, lng) {
+            lat = parseFloat(lat);
+            lng = parseFloat(lng);
+            if (!map) {
+                map = L.map('leafletMap').setView([lat, lng], 16);
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '© OpenStreetMap'
+                }).addTo(map);
+                marker = L.marker([lat, lng], { draggable: true }).addTo(map);
+                marker.on('dragend', function() {
+                    const pos = marker.getLatLng();
+                    updateCoords(pos.lat, pos.lng, true);
+                });
+            } else {
+                marker.setLatLng([lat, lng]);
+                map.setView([lat, lng], 16);
+            }
+        }
+
+        function updateCoords(lat, lng, reverse) {
+            const fixedLat = parseFloat(lat).toFixed(6);
+            const fixedLng = parseFloat(lng).toFixed(6);
+            document.getElementById('latlngOutput').textContent = `Lat: ${fixedLat}, Lng: ${fixedLng}`;
+            fieldLat.value = fixedLat;
+            fieldLng.value = fixedLng;
+            if (reverse) {
+                locationChosen = true;
+                reverseGeocode(lat, lng);
+            }
+        }
+
+        function fillFromNominatim(item) {
+            const addr = item.address || {};
+            fieldStreet.value = item.display_name || '';
+            fieldCity.value = addr.city || addr.town || addr.village || addr.county || '';
+            fieldProvince.value = addr.state || '';
+            fieldZip.value = addr.postcode || '';
+        }
+
+        function reverseGeocode(lat, lng) {
+            fieldStreet.value = 'Sedang mengambil alamat...';
+            fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lng}&addressdetails=1`)
+                .then(res => res.json())
+                .then(data => { if (data.address) fillFromNominatim(data); else fieldStreet.value = ''; })
+                .catch(() => { fieldStreet.value = ''; });
+        }
+
+        function showFormErrors(messages) {
+            addressFormErrors.replaceChildren(...messages.map(m => {
+                const li = document.createElement('p');
+                li.textContent = m;
+                return li;
+            }));
+            addressFormErrors.classList.remove('hidden');
+        }
+
+        function openAddAddress() {
+            closeSelectAddressModal();
+            addressForm.reset();
+            document.getElementById('phone').value = @json(auth('customer')->user()->phone ?? '');
+            addressFormErrors.classList.add('hidden');
+            searchInput.value = '';
+            locationChosen = false;
+            mapModal.classList.replace('hidden', 'flex');
+
+            setTimeout(() => {
+                initMap(DEFAULT_MAP_LAT, DEFAULT_MAP_LNG);
+                map.invalidateSize();
+                updateCoords(DEFAULT_MAP_LAT, DEFAULT_MAP_LNG, false);
+
+                // Coba lokasi pelanggan; bila ditolak, pelanggan mencari alamat atau menggeser penanda sendiri.
+                if (navigator.geolocation) {
+                    navigator.geolocation.getCurrentPosition(pos => {
+                        if (locationChosen) return;
+                        initMap(pos.coords.latitude, pos.coords.longitude);
+                        updateCoords(pos.coords.latitude, pos.coords.longitude, true);
+                    }, () => {}, { timeout: 8000 });
+                }
+            }, 200);
+        }
+
+        function closeAddAddress() {
+            mapModal.classList.replace('flex', 'hidden');
+        }
+
+        document.querySelectorAll('.open-add-address-btn').forEach(btn => btn.addEventListener('click', openAddAddress));
+        closeMapBtn.addEventListener('click', closeAddAddress);
+        mapModal.addEventListener('click', e => { if (e.target === mapModal) closeAddAddress(); });
+
+        searchBtn.addEventListener('click', function() {
+            const query = searchInput.value.trim();
+            if (!query) return;
+
+            searchBtn.innerHTML = '<i class="fas fa-spinner fa-spin"></i>';
+            fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(query)}&limit=1&addressdetails=1`)
+                .then(res => res.json())
+                .then(data => {
+                    if (data.length > 0) {
+                        locationChosen = true;
+                        initMap(data[0].lat, data[0].lon);
+                        updateCoords(data[0].lat, data[0].lon, false);
+                        fillFromNominatim(data[0]);
+                        document.getElementById('searchMessage')?.classList.add('hidden');
+                    } else {
+                        showFormErrors(['Lokasi tidak ditemukan. Coba kata kunci lain atau geser penanda di peta.']);
+                    }
+                })
+                .catch(() => showFormErrors(['Gagal mencari lokasi. Coba lagi.']))
+                .finally(() => { searchBtn.innerHTML = '<i class="fas fa-search"></i>'; });
+        });
+        searchInput.addEventListener('keypress', e => { if (e.key === 'Enter') { e.preventDefault(); searchBtn.click(); } });
+
+        currentLocationBtn.addEventListener('click', function() {
+            if (!navigator.geolocation) return alert('Geolocation tidak didukung browser ini.');
+            const original = currentLocationBtn.innerHTML;
+            currentLocationBtn.innerHTML = '<i class="fas fa-spinner fa-spin mr-2"></i> Mencari...';
+            navigator.geolocation.getCurrentPosition(pos => {
+                initMap(pos.coords.latitude, pos.coords.longitude);
+                updateCoords(pos.coords.latitude, pos.coords.longitude, true);
+                currentLocationBtn.innerHTML = original;
+            }, () => {
+                alert('Gagal mengakses lokasi. Pastikan GPS aktif.');
+                currentLocationBtn.innerHTML = original;
+            });
+        });
+
+        // Simpan alamat lewat AJAX, lalu langsung pilih untuk checkout ini (halaman tidak dimuat ulang).
+        addressForm.addEventListener('submit', async function(e) {
+            e.preventDefault();
+            addressFormErrors.classList.add('hidden');
+
+            if (!locationChosen) {
+                showFormErrors(['Tentukan lokasi pengiriman dulu: cari alamat, pakai lokasi saat ini, atau geser penanda di peta.']);
+                return;
+            }
+            addressFormSubmit.disabled = true;
+
+            try {
+                const res = await fetch(addressForm.action, {
+                    method: 'POST',
+                    headers: {
+                        'Accept': 'application/json',
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'X-CSRF-TOKEN': addressForm.querySelector('input[name="_token"]').value
+                    },
+                    body: new FormData(addressForm)
+                });
+                const data = await res.json().catch(() => ({}));
+
+                if (res.status === 422 && data.errors) {
+                    showFormErrors(Object.values(data.errors).flat());
+                    return;
+                }
+                if (!res.ok) {
+                    showFormErrors([data.message || 'Gagal menyimpan alamat. Silakan coba lagi.']);
+                    return;
+                }
+
+                const a = data.address;
+                const option = document.createElement('div');
+                option.className = 'border border-gray-200 rounded-lg p-4 flex justify-between items-center transition hover:shadow-md address-option cursor-pointer';
+                option.setAttribute('data-address-id', a.id);
+                option.setAttribute('data-address-label', a.label || 'Alamat');
+                option.setAttribute('data-address-recipient', a.recipient);
+                option.setAttribute('data-address-detail', a.detail);
+                option.setAttribute('data-address-default', a.is_default ? '1' : '0');
+                option.setAttribute('data-lat', a.latitude ?? '0');
+                option.setAttribute('data-lng', a.longitude ?? '0');
+
+                const left = document.createElement('div');
+                left.className = 'flex items-start space-x-3';
+                const homeIcon = document.createElement('i');
+                homeIcon.className = 'fas fa-home text-gray-700 mt-1 flex-shrink-0';
+                const text = document.createElement('div');
+                const l = document.createElement('p');
+                l.className = 'font-bold text-gray-800 address-label';
+                l.textContent = a.label || 'Alamat';
+                if (a.is_default) {
+                    const badge = document.createElement('span');
+                    badge.className = 'text-xs bg-primary text-white px-2 py-0.5 rounded-full ml-2';
+                    badge.textContent = 'Utama';
+                    l.appendChild(badge);
+                }
+                const r = document.createElement('p');
+                r.className = 'text-sm text-gray-700 address-recipient';
+                r.textContent = a.recipient;
+                const d = document.createElement('p');
+                d.className = 'text-sm text-gray-800 address-detail line-clamp-2';
+                d.textContent = a.detail;
+                text.append(l, r, d);
+                left.append(homeIcon, text);
+
+                const right = document.createElement('div');
+                right.className = 'flex-shrink-0';
+                const check = document.createElement('i');
+                check.className = 'fas fa-check-circle text-gray-300 check-icon text-xl';
+                right.appendChild(check);
+                option.append(left, right);
+
+                document.getElementById('address-empty-note')?.remove();
+                addressList.prepend(option);
+
+                markOption(option, true);
+                currentSelectedAddress = option;
+                applyAddress(option);
+                closeAddAddress();
+            } catch (err) {
+                showFormErrors(['Gagal menyimpan alamat. Periksa koneksi internet Anda lalu coba lagi.']);
+            } finally {
+                addressFormSubmit.disabled = false;
+            }
         });
 
         // --- FUNGSI PENGUMPULAN DATA CHECKOUT (PENTING: Data dikirim sebagai SATU OBJEK TUNGGAL) ---
@@ -704,4 +954,5 @@
         calculateFinalTotal();
     });
 </script>
+@endpush
 @endsection

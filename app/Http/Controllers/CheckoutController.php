@@ -118,6 +118,9 @@ class CheckoutController extends Controller
             'payment_method_id' => 'required|exists:payment_methods,id',
             'shipping_details_json' => 'required|json',
             'items_json' => 'nullable',
+            // Pesan pembeli untuk penjual, per cabang (satu order per cabang).
+            'branch_notes' => 'nullable|array',
+            'branch_notes.*' => 'nullable|string|max:500',
         ]);
 
         $customerId = Auth::guard('customer')->user()->id;
@@ -251,6 +254,8 @@ class CheckoutController extends Controller
 
                 // dd($addressId, $mode);
 
+                $customerNote = trim((string) ($validated['branch_notes'][$branchId] ?? ''));
+
                 $discountTotal = 0;
                 $shippingCost = 0;
 
@@ -281,7 +286,11 @@ class CheckoutController extends Controller
                     'total_amount' => $totalAmount,
                     'payment_method_id' => $validated['payment_method_id'],
                     'placed_at' => Carbon::now(),
-                    'meta' => ['delivery_mode' => $mode, 'selected_address_id' => $addressId],
+                    'meta' => array_filter([
+                        'delivery_mode' => $mode,
+                        'selected_address_id' => $addressId,
+                        'customer_note' => $customerNote !== '' ? $customerNote : null,
+                    ], fn ($v) => $v !== null),
                     'address_id' => $addressId,
                     'delivery_method' => $mode,
                 ];

@@ -43,8 +43,9 @@ class MemberAddressController extends Controller
 
         $customer = Auth::guard('customer')->user();
 
-        // 2. Logika is_default
-        $isDefault = $request->has('is_default');
+        // 2. Logika is_default. Alamat pertama otomatis jadi alamat utama.
+        $isDefault = $request->has('is_default')
+            || !Addresses::where('customer_id', $customer->id)->exists();
         
         if ($isDefault) {
             // Jika alamat baru dijadikan default, set semua alamat lama menjadi non-default
@@ -59,6 +60,24 @@ class MemberAddressController extends Controller
         $address->country = $request->country ?? 'ID'; // Set default jika tidak ada input country
         
         $address->save();
+
+        // Permintaan AJAX (mis. tambah alamat dari halaman checkout): balas JSON agar halaman
+        // yang sedang dibuka tidak dimuat ulang dan data checkout tidak hilang.
+        if ($request->expectsJson()) {
+            return response()->json([
+                'message' => 'Alamat baru berhasil disimpan.',
+                'address' => [
+                    'id' => $address->id,
+                    'label' => $address->label,
+                    'recipient' => ($customer->full_name ?? 'N/A') . ' (' . ($address->phone ?? 'N/A') . ')',
+                    'detail' => collect([$address->street, $address->city, trim($address->province . ' ' . $address->postal_code)])
+                        ->filter()->implode(', '),
+                    'latitude' => $address->latitude,
+                    'longitude' => $address->longitude,
+                    'is_default' => (bool) $address->is_default,
+                ],
+            ], 201);
+        }
 
         return redirect()->route('member.addresses.index')->with('success', 'Alamat baru berhasil ditambahkan dan disimpan!');
     }

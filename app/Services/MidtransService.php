@@ -4,7 +4,9 @@ namespace App\Services;
 
 use App\Models\Order;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class MidtransService
 {
@@ -29,6 +31,141 @@ class MidtransService
             : 'https://api.sandbox.midtrans.com';
 
         return $base . '/v2/' . rawurlencode($orderId) . '/status';
+    }
+
+    public function expireUrl(string $orderId): string
+    {
+        $base = config('services.midtrans.is_production')
+            ? 'https://api.midtrans.com'
+            : 'https://api.sandbox.midtrans.com';
+
+        return $base . '/v2/' . rawurlencode($orderId) . '/expire';
+    }
+
+    /** Berapa kali pelanggan boleh mengganti metode bayar satu order (mencegah penyalahgunaan). */
+    public const MAX_METHOD_CHANGES = 5;
+
+    /**
+     * order_id yang dipakai di Midtrans untuk percobaan pembayaran saat ini. Biasanya sama dengan
+     * order_no; setelah pelanggan mengganti metode bayar menjadi "{order_no}-{percobaan ke}", karena
+     * Midtrans tidak mengizinkan order_id yang sama dipakai ulang untuk transaksi baru.
+     */
+    public function gatewayOrderId(Order $order): string
+    {
+        $id = $this->metaOf($order)['midtrans_order_id'] ?? null;
+
+        return is_string($id) && $id !== '' ? $id : $order->order_no;
+    }
+
+    /** Kebalikan gatewayOrderId(): order_id Midtrans -> order_no ("ORDABC12345-2" -> "ORDABC12345"). */
+    public static function orderNoFromGatewayId(string $gatewayId): string
+    {
+        return preg_replace('/-\d{1,3}$/', '', $gatewayId);
+    }
+
+    /** POST Expire API: transaksi pending menjadi kedaluwarsa dan tidak bisa dibayar lagi. */
+    public function expireTransaction(string $gatewayId): array
+    {
+        $response = Http::withBasicAuth(config('services.midtrans.server_key'), '')
+            ->acceptJson()
+            ->timeout(10)
+            ->post($this->expireUrl($gatewayId));
+
+        return is_array($response->json()) ? $response->json() : [];
+    }
+
+    /**
+     * Siapkan penggantian metode bayar: transaksi pending lama di Midtrans di-expire (agar VA/QR lama
+     * tidak bisa dipakai), lalu order diberi order_id Midtrans baru + Snap token baru dibuat saat
+     * pelanggan membuka halaman pembayaran.
+     *
+     * @return bool true bila metode lama dibatalkan; false bila pelanggan memang belum memilih metode.
+     *
+     * @throws PaymentMethodChangeException pesan aman ditampilkan ke pelanggan
+     */
+    public function prepareMethodChange(Order $order): bool
+    {
+        if ($order->payment_status === 'paid') {
+            throw new PaymentMethodChangeException('Pesanan ini sudah dibayar.');
+        }
+        if ($order->status !== 'pending') {
+            throw new PaymentMethodChangeException('Metode pembayaran hanya dapat diganti untuk pesanan yang menunggu pembayaran.');
+        }
+
+        $attempt = (int) ($this->metaOf($order)['payment_attempt'] ?? 1);
+        if ($attempt > self::MAX_METHOD_CHANGES) {
+            throw new PaymentMethodChangeException('Batas penggantian metode pembayaran untuk pesanan ini sudah tercapai. Silakan hubungi toko.');
+        }
+
+        $gatewayId = $this->gatewayOrderId($order);
+        $busy = new PaymentMethodChangeException('Metode pembayaran belum dapat diganti saat ini. Silakan coba beberapa saat lagi.');
+
+        try {
+            $remote = $this->fetchStatus($gatewayId);
+
+            // Midtrans belum punya transaksi: pelanggan belum memilih metode, tidak ada yang perlu diganti.
+            if ($remote === null) {
+                return false;
+            }
+
+            $paidMessage = 'Pembayaran Anda sudah kami terima, jadi metode tidak dapat diganti. Status pesanan akan segera diperbarui.';
+            if ($this->isPaidStatus($remote)) {
+                throw new PaymentMethodChangeException($paidMessage);
+            }
+
+            if (($remote['transaction_status'] ?? '') === 'pending') {
+                $result = $this->expireTransaction($gatewayId);
+
+                if ((string) ($result['status_code'] ?? '') !== '200') {
+                    // Status bisa berubah di antara dua panggilan (mis. baru saja dibayar): cek ulang.
+                    $again = $this->fetchStatus($gatewayId);
+                    if ($again && $this->isPaidStatus($again)) {
+                        throw new PaymentMethodChangeException($paidMessage);
+                    }
+                    if (!$again || !in_array($again['transaction_status'] ?? '', ['expire', 'cancel'], true)) {
+                        Log::warning('Midtrans expire rejected for ' . $gatewayId . ': ' . json_encode($result));
+                        throw $busy;
+                    }
+                }
+            }
+            // expire / cancel / deny / failure: transaksi lama sudah tidak aktif, boleh lanjut.
+        } catch (PaymentMethodChangeException $e) {
+            throw $e;
+        } catch (\Throwable $e) {
+            Log::error('Midtrans change payment method failed: ' . $e->getMessage());
+            throw $busy;
+        }
+
+        DB::transaction(function () use ($order, $gatewayId, $attempt) {
+            $locked = Order::where('id', $order->id)->lockForUpdate()->first();
+
+            if ($locked->payment_status === 'paid') {
+                throw new PaymentMethodChangeException('Pembayaran Anda sudah kami terima, jadi metode tidak dapat diganti. Status pesanan akan segera diperbarui.');
+            }
+            // Permintaan ganda (klik dua kali / dua tab): yang pertama sudah mengganti order_id.
+            if ($this->gatewayOrderId($locked) !== $gatewayId) {
+                return;
+            }
+
+            $meta = $this->metaOf($locked);
+            $meta['payment_attempts'][] = [
+                'order_id' => $gatewayId,
+                'payment_type' => $meta['midtrans']['payment_type'] ?? null,
+                'replaced_at' => now()->toIso8601String(),
+            ];
+            $meta['payment_attempt'] = $attempt + 1;
+            $meta['midtrans_order_id'] = $locked->order_no . '-' . ($attempt + 1);
+            unset(
+                $meta['snap_token'], $meta['snap_redirect_url'], $meta['snap_token_at'],
+                $meta['snap_expires_at'], $meta['snap_token_amount'], $meta['midtrans']
+            );
+
+            $locked->meta = $meta;
+            $locked->payment_status = 'pending';
+            $locked->save();
+        });
+
+        return true;
     }
 
     /**
@@ -105,7 +242,7 @@ class MidtransService
 
         $payload = [
             'transaction_details' => [
-                'order_id' => $order->order_no,
+                'order_id' => $this->gatewayOrderId($order),
                 'gross_amount' => (int) $order->total_amount,
             ],
             'item_details' => $items,

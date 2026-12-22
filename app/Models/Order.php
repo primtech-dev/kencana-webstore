@@ -104,6 +104,12 @@ class Order extends Model
         return $this->hasMany(Order_Items::class, 'order_id');
     }
 
+    /** Riwayat status (terbaru dulu): status, waktu, dan pesan dari toko/sistem. */
+    public function statusHistories(): HasMany
+    {
+        return $this->hasMany(OrderStatusHistory::class, 'order_id')->orderByDesc('created_at')->orderByDesc('id');
+    }
+
     public function address(): BelongsTo
     {
         return $this->belongsTo(Addresses::class, 'address_id');
