@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Jobs\SendPaymentSuccessNotification;
 use App\Models\Order;
 use App\Services\MidtransService;
+use App\Services\StockReservation;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
@@ -156,6 +157,10 @@ class PaymentController extends Controller
                     $order->status = 'cancelled';
                     $order->cancelled_at = now();
                     $note = 'Pembayaran Midtrans ' . ($status === 'expire' ? 'kedaluwarsa' : 'dibatalkan');
+
+                    // Order batal otomatis -> stok yang direservasi saat checkout dikembalikan.
+                    app(StockReservation::class)->release($order);
+                    $meta[StockReservation::FLAG] = false; // $meta disalin sebelum release; jangan menimpa penanda
                 }
             } elseif ($order->status === 'pending') {
                 // pending / deny / challenge: order tetap menunggu bayar (Snap mengizinkan coba metode lain).

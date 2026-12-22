@@ -8,6 +8,7 @@ use App\Models\Cart_Items;
 use App\Models\ProductVariant;
 use App\Models\Product;
 use App\Models\Branches;
+use App\Models\Inventory;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Auth;
 
@@ -85,15 +86,15 @@ class CartController extends Controller
         try {
             DB::beginTransaction();
 
-            // 2. Cari atau Buat Keranjang (Cart)
-            // Cari keranjang aktif (tanpa soft delete) untuk customer dan branch ini
-            $cart = Carts::firstOrCreate(
-                [
-                    'customer_id' => $customerId,
-                    'branch_id' => $branchId,
-                ]
-                // Jika keranjang baru dibuat, tidak ada tambahan data lain yang diperlukan
-            );
+            // 2. Cari atau Buat Keranjang (Cart). Unique (customer_id, branch_id) aktif di DB.
+            $cart = Carts::firstOrCreate([
+                'customer_id' => $customerId,
+                'branch_id' => $branchId,
+            ]);
+
+            // Kunci baris keranjang: request add-to-cart bersamaan untuk keranjang yang sama diproses berurutan,
+            // sehingga baca-ubah-tulis kuantitas di bawah tidak saling menimpa.
+            Carts::whereKey($cart->id)->lockForUpdate()->first();
 
             // 3. Cari atau Update Item Keranjang (CartItem)
             $cartItem = Cart_Items::where('cart_id', $cart->id)
@@ -102,17 +103,33 @@ class CartController extends Controller
                 ->where('deleted_at', null)
                 ->first();
 
+            $currentQty = $cartItem ? (int) $cartItem->quantity : 0;
+            $newQuantity = $currentQty + $quantity;
+
+            // Stok tersedia (sudah dikurangi reservasi order lain) di cabang ini.
+            $available = $this->availableStock((int) $variantId, (int) $branchId);
+            if ($newQuantity > $available) {
+                DB::rollBack();
+
+                $maxAdd = max(0, (int) floor($available) - $currentQty);
+                return response()->json([
+                    'success' => false,
+                    'message' => $available < 1
+                        ? 'Stok produk ini sedang habis di cabang yang dipilih.'
+                        : "Stok tersedia {$this->fmtQty($available)}" . ($currentQty > 0 ? ", {$currentQty} sudah ada di keranjang Anda" : '') . '.',
+                    'max_stock' => (int) floor($available),
+                    'max_add' => $maxAdd,
+                ], 422);
+            }
+
             if ($cartItem) {
                 // Item sudah ada, update kuantitas dan harga (sebagai snapshot)
-                $newQuantity = $cartItem->quantity + $quantity;
                 $cartItem->update([
                     'quantity' => $newQuantity,
-                    // Biasanya harga di-update di setiap 'add to cart' untuk snapshot harga terbaru
                     'price_cents' => $priceCents,
                 ]);
                 $message = 'Kuantitas produk berhasil diperbarui di keranjang.';
             } else {
-                // Item belum ada, buat item keranjang baru
                 $cartItem = Cart_Items::create([
                     'cart_id' => $cart->id,
                     'product_id' => $productId,
@@ -134,12 +151,26 @@ class CartController extends Controller
             ]);
         } catch (\Exception $e) {
             DB::rollBack();
+            report($e);
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal menambahkan produk ke keranjang.',
-                'error' => $e->getMessage()
             ], 500);
         }
+    }
+
+    /** Stok yang masih bisa dipesan (inventory.available = on_hand - reserved) untuk varian di cabang. */
+    private function availableStock(int $variantId, int $branchId): float
+    {
+        return (float) (Inventory::where('variant_id', $variantId)
+            ->where('branch_id', $branchId)
+            ->whereNull('deleted_at')
+            ->value('available') ?? 0);
+    }
+
+    private function fmtQty(float $qty): string
+    {
+        return rtrim(rtrim(number_format($qty, 2, '.', ''), '0'), '.') ?: '0';
     }
 
     public function destroy($itemId)
@@ -179,25 +210,51 @@ class CartController extends Controller
         ]);
 
         try {
-            // 1. Cari item keranjang berdasarkan ID
-            $cartItem = Cart_Items::find($itemId);
+            $customerId = Auth::guard('customer')->id();
 
-            if (!$cartItem) {
-                return response()->json(['success' => false, 'message' => 'Item keranjang tidak ditemukan.'], 404);
-            }
+            $result = DB::transaction(function () use ($request, $itemId, $customerId) {
+                // Hanya item milik customer yang login; dikunci agar update bersamaan berurutan.
+                $cartItem = Cart_Items::whereKey($itemId)
+                    ->whereHas('cart', fn($q) => $q->where('customer_id', $customerId))
+                    ->with('cart')
+                    ->lockForUpdate()
+                    ->first();
 
-            // update qty nya di Cart_Items
-            $new_quantity = $request->input('quantity');
-            $cartItem->update(['quantity' => $new_quantity]);
-        
-            return response()->json([
-                'success' => true,
-                'message' => 'Kuantitas berhasil diperbarui.',
-                'new_quantity' => $cartItem->quantity,
-            ]);
+                if (!$cartItem) {
+                    return ['status' => 404, 'body' => ['success' => false, 'message' => 'Item keranjang tidak ditemukan.']];
+                }
 
+                $requested = (int) $request->input('quantity');
+                $available = $this->availableStock((int) $cartItem->variant_id, (int) $cartItem->cart->branch_id);
+                $max = (int) floor($available);
+
+                if ($requested > $max) {
+                    // Simpan jumlah maksimum yang tersedia agar tampilan dan database konsisten.
+                    if ($max >= 1) {
+                        $cartItem->update(['quantity' => $max]);
+                    }
+
+                    return ['status' => 200, 'body' => [
+                        'success' => false,
+                        'message' => $max < 1
+                            ? 'Stok produk ini sedang habis di cabang yang dipilih.'
+                            : "Stok tersedia hanya {$this->fmtQty($available)}.",
+                    ] + ($max >= 1 ? ['max_stock' => $max] : [])];
+                }
+
+                $cartItem->update(['quantity' => $requested]);
+
+                return ['status' => 200, 'body' => [
+                    'success' => true,
+                    'message' => 'Kuantitas berhasil diperbarui.',
+                    'new_quantity' => $cartItem->quantity,
+                ]];
+            });
+
+            return response()->json($result['body'], $result['status']);
         } catch (\Exception $e) {
-            return response()->json(['success' => false, 'message' => 'Gagal memperbarui kuantitas: ' . $e->getMessage()], 500);
+            report($e);
+            return response()->json(['success' => false, 'message' => 'Gagal memperbarui kuantitas.'], 500);
         }
     }
 }
