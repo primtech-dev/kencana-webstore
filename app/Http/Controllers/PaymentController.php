@@ -2,12 +2,14 @@
 
 namespace App\Http\Controllers;
 
+use App\Jobs\SendPaymentSuccessNotification;
 use App\Models\Order;
 use App\Services\MidtransService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 
 class PaymentController extends Controller
 {
@@ -58,54 +60,139 @@ class PaymentController extends Controller
             return response()->json(['message' => 'Invalid signature'], 403);
         }
 
-        $status = $data['transaction_status'] ?? '';
-        $fraud = $data['fraud_status'] ?? null;
-        $found = true;
+        $orderNo = (string) ($data['order_id'] ?? '');
+        $existing = Order::where('order_no', $orderNo)->first();
 
-        DB::transaction(function () use ($data, $status, $fraud, &$found) {
-            // Kunci baris order agar notifikasi yang datang bersamaan diproses berurutan.
-            $order = Order::where('order_no', $data['order_id'] ?? '')->lockForUpdate()->first();
-            if (!$order) {
-                $found = false;
-                return;
-            }
-
-            $isPaidNotification = in_array($status, ['capture', 'settlement'], true)
-                && ($fraud === null || $fraud === 'accept');
-
-            // Order yang sudah lunas tidak boleh diubah oleh notifikasi lain
-            // (mis. 'expire'/'pending' yang terlambat tiba).
-            if ($order->payment_status === 'paid' && !$isPaidNotification) {
-                return;
-            }
-
-            if ($isPaidNotification) {
-                $order->payment_status = 'paid';
-                $order->status = 'paid';
-            } elseif (in_array($status, ['cancel', 'deny', 'expire'], true)) {
-                $order->payment_status = $status === 'expire' ? 'expired' : 'failed';
-                $order->status = 'cancelled';
-                $order->cancelled_at = now();
-            } else {
-                $order->payment_status = 'pending';
-            }
-
-            $meta = $this->midtrans->metaOf($order);
-            $meta['midtrans'] = [
-                'transaction_id' => $data['transaction_id'] ?? null,
-                'payment_type' => $data['payment_type'] ?? null,
-                'transaction_status' => $status,
-            ];
-            $order->meta = $meta;
-            $order->save();
-        });
-
-        if (!$found) {
+        if (!$existing) {
             // Signature valid tapi order tidak ada (mis. tombol "Test notification URL" di
             // dashboard Midtrans memakai order dummy). Balas 200 agar Midtrans tidak mengulang kirim.
             Log::info('Midtrans notification for unknown order ignored: ' . ($data['order_id'] ?? '-'));
             return response()->json(['message' => 'Order not found, ignored']);
         }
+
+        // Dokumentasi Midtrans: notifikasi yang menyatakan lunas, atau yang membalik order lunas
+        // (reversal 'deny', refund, chargeback), dikonfirmasi dulu lewat GET Status API.
+        $reversalStatuses = ['deny', 'refund', 'partial_refund', 'chargeback', 'partial_chargeback'];
+        $needsConfirm = $this->midtrans->isPaidStatus($data)
+            || ($existing->payment_status === 'paid' && in_array($data['transaction_status'] ?? '', $reversalStatuses, true));
+
+        if ($needsConfirm) {
+            try {
+                $remote = $this->midtrans->fetchStatus($orderNo);
+            } catch (\Throwable $e) {
+                // 503 -> Midtrans mengulang kirim notifikasi (sampai 4x).
+                Log::error('Midtrans status check failed: ' . $e->getMessage());
+                return response()->json(['message' => 'Status check unavailable'], 503);
+            }
+
+            if ($remote === null) {
+                Log::warning('Midtrans notification not confirmed by Status API: ' . $orderNo);
+                return response()->json(['message' => 'Transaction not found at Midtrans, ignored']);
+            }
+
+            // Pakai status terbaru dari Midtrans (notifikasi bisa datang tidak berurutan).
+            $data = array_merge($data, array_intersect_key($remote, array_flip([
+                'status_code', 'transaction_status', 'fraud_status', 'gross_amount', 'payment_type', 'transaction_id',
+            ])));
+
+            if ($this->midtrans->isPaidStatus($data) && (int) round((float) $data['gross_amount']) !== (int) $existing->total_amount) {
+                Log::error('Midtrans paid amount mismatch for ' . $orderNo . ': ' . $data['gross_amount'] . ' vs ' . $existing->total_amount);
+                return response()->json(['message' => 'Amount mismatch, ignored']);
+            }
+        }
+
+        $status = $data['transaction_status'] ?? '';
+        $fraud = $data['fraud_status'] ?? null;
+        $isPaidNotification = $this->midtrans->isPaidStatus($data);
+        $becamePaid = false;
+
+        DB::transaction(function () use ($data, $status, $fraud, $isPaidNotification, $orderNo, &$becamePaid) {
+            // Kunci baris order agar notifikasi yang datang bersamaan diproses berurutan.
+            $order = Order::where('order_no', $orderNo)->lockForUpdate()->first();
+
+            $meta = $this->midtrans->metaOf($order);
+            $fromStatus = $order->status;
+            $note = null;
+
+            if ($order->payment_status === 'paid' && !$isPaidNotification) {
+                // Order sudah lunas: notifikasi lain (mis. 'expire'/'pending' terlambat) diabaikan,
+                // kecuali pembalikan dana yang harus ditangani.
+                if ($status === 'deny') {
+                    // Reversal (Permata, Mandiri Bill, Indomaret): dana kembali ke pelanggan, anggap belum bayar.
+                    $order->payment_status = 'failed';
+                    $meta['payment_reversed_at'] = now()->toIso8601String();
+                    Log::warning('Midtrans payment reversed (deny after settlement): ' . $order->order_no);
+
+                    if ($order->status === 'paid') {
+                        $order->status = 'pending';
+                        $note = 'Pembayaran Midtrans dibatalkan oleh penyedia pembayaran (reversal)';
+                    }
+                } elseif (in_array($status, ['refund', 'partial_refund', 'chargeback', 'partial_chargeback'], true)) {
+                    // Tidak mengubah status order; tandai agar admin menindaklanjuti.
+                    $meta['midtrans_refund_status'] = $status;
+                    Log::warning("Midtrans {$status} for paid order: " . $order->order_no);
+                } else {
+                    return;
+                }
+            } elseif ($isPaidNotification) {
+                $order->payment_status = 'paid';
+
+                if ($order->status === 'pending') {
+                    $order->status = 'paid';
+                    $note = 'Pembayaran Midtrans diterima (' . ($data['payment_type'] ?? '-') . ')';
+                    $becamePaid = true;
+                } elseif ($order->status === 'cancelled') {
+                    // Jangan menghidupkan lagi order yang sudah dibatalkan; tandai untuk refund/tindak lanjut admin.
+                    $meta['needs_refund'] = true;
+                    Log::warning('Midtrans paid notification for cancelled order: ' . $order->order_no);
+                } else {
+                    // Status lain (processing/shipped/dst.) tidak diubah; hanya payment_status.
+                    $becamePaid = true;
+                }
+            } elseif (in_array($status, ['cancel', 'expire'], true)) {
+                $order->payment_status = $status === 'expire' ? 'expired' : 'failed';
+
+                if ($order->status === 'pending') {
+                    $order->status = 'cancelled';
+                    $order->cancelled_at = now();
+                    $note = 'Pembayaran Midtrans ' . ($status === 'expire' ? 'kedaluwarsa' : 'dibatalkan');
+                }
+            } elseif ($order->status === 'pending') {
+                // pending / deny / challenge: order tetap menunggu bayar (Snap mengizinkan coba metode lain).
+                $order->payment_status = 'pending';
+            }
+
+            $meta['midtrans'] = [
+                'transaction_id' => $data['transaction_id'] ?? null,
+                'payment_type' => $data['payment_type'] ?? null,
+                'transaction_status' => $status,
+                'fraud_status' => $fraud,
+                'gross_amount' => $data['gross_amount'] ?? null,
+                'updated_at' => now()->toIso8601String(),
+            ];
+            $order->meta = $meta;
+            $order->save();
+
+            // Tabel dibuat oleh migrasi backoffice; jangan sampai webhook gagal bila belum dimigrasi
+            // (error SQL di tengah transaksi Postgres membatalkan seluruh update pembayaran).
+            if ($order->status !== $fromStatus && Schema::hasTable('order_status_histories')) {
+                // Riwayat status yang sama dengan yang ditulis backoffice (user_id null = "Sistem").
+                DB::table('order_status_histories')->insert([
+                    'order_id' => $order->id,
+                    'from_status' => $fromStatus,
+                    'to_status' => $order->status,
+                    'user_id' => null,
+                    'note' => $note,
+                    'created_at' => now(),
+                ]);
+            }
+
+            if ($becamePaid) {
+                // Job diantre setelah commit dan dikirim di luar request, agar webhook membalas cepat
+                // (Midtrans menyarankan respons < 5 detik).
+                SendPaymentSuccessNotification::dispatch($order->id)->afterCommit();
+            }
+        });
 
         return response()->json(['message' => 'OK']);
     }
