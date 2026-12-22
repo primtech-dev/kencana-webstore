@@ -58,8 +58,10 @@ return [
         'admin_fallback' => env('WA_ADMIN_FALLBACK'),
     ],
 
-    // URL backoffice (tautan di notifikasi WhatsApp ke admin cabang)
-    'backoffice_url' => env('APP_URL_BE'),
+    // URL backoffice untuk tautan di notifikasi WhatsApp ke admin cabang (mis. https://backoffice.example.com).
+    // APP_URL_BE di webstore berarti alamat penyimpanan gambar (berakhiran /storage/), jadi BACKOFFICE_URL dipakai
+    // lebih dulu; bila kosong, diturunkan dari APP_URL_BE dengan membuang akhiran /storage.
+    'backoffice_url' => env('BACKOFFICE_URL') ?: preg_replace('#/storage/?$#', '', rtrim((string) env('APP_URL_BE'), '/')),
 
     // Akun demo untuk review payment gateway: OTP tetap, tanpa kirim WhatsApp.
     'demo_account' => [
