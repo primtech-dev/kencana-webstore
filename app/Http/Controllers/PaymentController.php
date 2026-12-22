@@ -124,7 +124,7 @@ class PaymentController extends Controller
                     $meta['payment_reversed_at'] = now()->toIso8601String();
                     Log::warning('Midtrans payment reversed (deny after settlement): ' . $order->order_no);
 
-                    if ($order->status === 'paid') {
+                    if (in_array($order->status, ['paid', 'processing'], true)) {
                         $order->status = 'pending';
                         $note = 'Pembayaran Midtrans dibatalkan oleh penyedia pembayaran (reversal)';
                     }
@@ -139,7 +139,8 @@ class PaymentController extends Controller
                 $order->payment_status = 'paid';
 
                 if ($order->status === 'pending') {
-                    $order->status = 'paid';
+                    // Lunas via gateway -> langsung "Diproses" (tidak perlu konfirmasi manual admin).
+                    $order->status = 'processing';
                     $note = 'Pembayaran Midtrans diterima (' . ($data['payment_type'] ?? '-') . ')';
                     $becamePaid = true;
                 } elseif ($order->status === 'cancelled') {
