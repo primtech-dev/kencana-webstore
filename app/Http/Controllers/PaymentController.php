@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Jobs\SendPaymentSuccessNotification;
 use App\Models\Order;
+use App\Services\BranchOrderNotifier;
 use App\Services\MidtransService;
 use App\Services\StockReservation;
 use Illuminate\Http\Request;
@@ -197,6 +198,11 @@ class PaymentController extends Controller
                 // Job diantre setelah commit dan dikirim di luar request, agar webhook membalas cepat
                 // (Midtrans menyarankan respons < 5 detik).
                 SendPaymentSuccessNotification::dispatch($order->id)->afterCommit();
+
+                // Admin cabang diberi tahu lewat WhatsApp. Dijalankan setelah respons webhook terkirim
+                // (tanpa worker antrean), setelah transaksi commit.
+                $orderId = $order->id;
+                dispatch(fn () => app(BranchOrderNotifier::class)->notify($orderId, 'paid'))->afterResponse();
             }
         });
 
