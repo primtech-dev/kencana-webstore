@@ -19,6 +19,8 @@ use Illuminate\Support\Str;
 use App\Models\ProductVariant;
 use Illuminate\Support\Facades\Http;
 use Symfony\Component\Mime\Message;
+use App\Services\StockReservation;
+use App\Services\StockUnavailableException;
 
 class CheckoutController extends Controller
 {
@@ -159,7 +161,7 @@ class CheckoutController extends Controller
         } else {
             // $productId = $request->input('product_id');
             $variantId = $request->input('variant_id');
-            $quantity = $request->input('quantity', 1);
+            $quantity = (int) $request->input('quantity', 1);
             $branchId = $request->input('branch_id');
 
             // dd( $variantId, $quantity);
@@ -192,6 +194,26 @@ class CheckoutController extends Controller
         DB::beginTransaction();
 
         try {
+            if ($isCartCheckout) {
+                // Kunci item keranjang: submit ganda / dua tab menunggu di sini. Setelah request pertama
+                // commit (item terhapus), request kedua melihat item hilang dan dibatalkan -> tidak ada order ganda.
+                $expected = $cartItems->count();
+                $cartItems = Cart_Items::whereIn('id', $cartItems->pluck('id'))
+                    ->whereHas('cart', fn($q) => $q->where('customer_id', $customerId))
+                    ->with(['product', 'variant', 'cart.branch'])
+                    ->lockForUpdate()
+                    ->get();
+
+                if ($cartItems->count() !== $expected) {
+                    throw new \RuntimeException('Keranjang sudah berubah atau pesanan sedang diproses. Silakan periksa kembali keranjang Anda.');
+                }
+
+                // Qty/harga dibaca ulang setelah lock (bisa berubah sejak dibaca di atas).
+                $selectedItemsPerBranch = $cartItems->groupBy(fn($item) => $item->cart->branch_id);
+            }
+
+            $reservation = app(StockReservation::class);
+
             foreach ($selectedItemsPerBranch as $branchId => $cartItemsForBranch) {
 
                 $shippingDetail = $sharedShippingDetail;
@@ -272,6 +294,9 @@ class CheckoutController extends Controller
                 }, $lineItemsData);
 
                 Order_Items::insert($lineItemsWithOrderId);
+
+                // Reservasi stok atomik; gagal (stok kurang) -> seluruh transaksi di-rollback.
+                $reservation->reserve($order);
             }
 
             if ($isCartCheckout) {
@@ -296,11 +321,15 @@ class CheckoutController extends Controller
 
             return redirect()->route('history.transactions.index', ['status' => 'pending'])
                 ->with('success', 'Pesanan berhasil dibuat. Silakan selesaikan pembayaran untuk setiap pesanan.');
+        } catch (StockUnavailableException $e) {
+            DB::rollBack();
+
+            return redirect('/keranjang')->with('error', $e->getMessage() . ' Silakan sesuaikan jumlah pesanan.')->withInput();
         } catch (\Exception $e) {
             DB::rollBack();
             Log::error('Order Creation Failed: ' . $e->getMessage(), ['exception' => $e]);
 
-            $errorMessage = Str::contains($e->getMessage(), 'Alamat pengiriman belum dipilih') ?
+            $errorMessage = Str::contains($e->getMessage(), ['Alamat pengiriman belum dipilih', 'Keranjang sudah berubah']) ?
                 $e->getMessage() : 'Gagal membuat order. Silakan coba lagi.';
 
             return redirect('/keranjang')->with('error', $errorMessage)->withInput();

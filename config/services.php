@@ -46,6 +46,14 @@ return [
         'client_key' => env('MIDTRANS_CLIENT_KEY'),
         'signature_key' => env('MIDTRANS_SIGNATURE_KEY'),
         'is_production' => (bool) env('MIDTRANS_IS_PRODUCTION', false),
+        // Masa berlaku link pembayaran/transaksi Snap (jam)
+        'expiry_hours' => (int) env('MIDTRANS_EXPIRY_HOURS', 24),
+    ],
+
+    // Gateway WhatsApp (notifikasi pembayaran ke customer)
+    'whatsapp' => [
+        'api_key' => env('WA_API_KEY'),
+        'api_url' => env('WA_API_URL'),
     ],
 
     // Akun demo untuk review payment gateway: OTP tetap, tanpa kirim WhatsApp.

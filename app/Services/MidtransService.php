@@ -22,8 +22,60 @@ class MidtransService
             : 'https://app.sandbox.midtrans.com/snap/snap.js';
     }
 
-    /** Snap token berlaku 24 jam; dipakai ulang hanya selama masih segar (pakai margin 1 jam). */
-    private const TOKEN_TTL_HOURS = 23;
+    public function statusUrl(string $orderId): string
+    {
+        $base = config('services.midtrans.is_production')
+            ? 'https://api.midtrans.com'
+            : 'https://api.sandbox.midtrans.com';
+
+        return $base . '/v2/' . rawurlencode($orderId) . '/status';
+    }
+
+    /**
+     * GET Status API (challenge response). Mengembalikan null bila transaksi belum ada di Midtrans
+     * (Snap: pelanggan belum memilih metode bayar -> HTTP 404 atau body status_code "404").
+     * Melempar exception bila Midtrans tidak dapat dihubungi / menolak kredensial.
+     */
+    public function fetchStatus(string $orderId): ?array
+    {
+        $response = Http::withBasicAuth(config('services.midtrans.server_key'), '')
+            ->acceptJson()
+            ->timeout(10)
+            ->get($this->statusUrl($orderId));
+
+        $body = $response->json();
+        $code = is_array($body) ? (string) ($body['status_code'] ?? '') : '';
+
+        if ($response->status() === 404 || $code === '404') {
+            return null;
+        }
+
+        if (!$response->successful() || !is_array($body) || in_array($code, ['401', '403', '500'], true)) {
+            throw new \RuntimeException('Midtrans status error: HTTP ' . $response->status() . ' ' . $response->body());
+        }
+
+        return $body;
+    }
+
+    /**
+     * Transaksi sukses menurut dokumentasi Midtrans: status_code 200, fraud_status accept,
+     * transaction_status settlement/capture.
+     */
+    public function isPaidStatus(array $data): bool
+    {
+        return (string) ($data['status_code'] ?? '') === '200'
+            && in_array($data['transaction_status'] ?? '', ['capture', 'settlement'], true)
+            && (($data['fraud_status'] ?? null) === null || $data['fraud_status'] === 'accept');
+    }
+
+    /** Margin sebelum kedaluwarsa: token yang hampir habis tidak dipakai ulang. */
+    private const TOKEN_REUSE_MARGIN_HOURS = 1;
+
+    /** Lama berlaku token Snap, link pembayaran, dan transaksi (default Midtrans: 24 jam). */
+    public function expiryHours(): int
+    {
+        return max(1, (int) config('services.midtrans.expiry_hours', 24));
+    }
 
     /**
      * Buat Snap token untuk order. Token dipakai ulang selama belum kedaluwarsa
@@ -63,6 +115,14 @@ class MidtransService
                 'phone' => $customer->phone ?? null,
             ],
             'callbacks' => ['finish' => route('history.transactions.show', $order->order_no)],
+            // start_time eksplisit: masa berlaku dihitung dari pembuatan token, bukan dari saat
+            // pelanggan memilih metode bayar (lihat dokumentasi Snap "Custom Expiry").
+            'expiry' => [
+                'start_time' => now()->setTimezone('Asia/Jakarta')->format('Y-m-d H:i:s O'),
+                'unit' => 'hour',
+                'duration' => $this->expiryHours(),
+            ],
+            'page_expiry' => ['duration' => $this->expiryHours(), 'unit' => 'hour'],
         ];
 
         $response = Http::withBasicAuth(config('services.midtrans.server_key'), '')
@@ -74,7 +134,9 @@ class MidtransService
         }
 
         $meta['snap_token'] = $response->json('token');
+        $meta['snap_redirect_url'] = $response->json('redirect_url');
         $meta['snap_token_at'] = now()->toIso8601String();
+        $meta['snap_expires_at'] = now()->addHours($this->expiryHours())->toIso8601String();
         $meta['snap_token_amount'] = (int) $order->total_amount;
         $order->meta = $meta;
         $order->save();
@@ -92,7 +154,12 @@ class MidtransService
             return false;
         }
 
-        return Carbon::parse($meta['snap_token_at'])->addHours(self::TOKEN_TTL_HOURS)->isFuture();
+        // Token lama (sebelum ada snap_expires_at) berlaku 24 jam sejak dibuat.
+        $expiresAt = !empty($meta['snap_expires_at'])
+            ? Carbon::parse($meta['snap_expires_at'])
+            : Carbon::parse($meta['snap_token_at'])->addHours(24);
+
+        return $expiresAt->subHours(self::TOKEN_REUSE_MARGIN_HOURS)->isFuture();
     }
 
     /** Meta order lama tersimpan sebagai string JSON (double-encoded); normalkan ke array. */
